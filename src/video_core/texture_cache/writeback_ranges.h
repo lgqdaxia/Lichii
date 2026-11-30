@@ -29,11 +29,23 @@ inline constexpr size_t MaxTickedRanges = 32;
 /// before holds all of it at a tick at least as new, and the ranges it holds all of at a tick no
 /// newer go. Past MaxTickedRanges, overlapping and touching ranges are merged, then the closest
 /// ones, each merged range at the newest of their ticks (it may then protect bytes between them).
-inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick) {
+/// Collectors instead keep exact coverage, merging only touching or overlapping equal ticks.
+inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick, bool exact = false) {
     if (begin >= end || std::ranges::any_of(ranges, [&](const TickedRange& range) {
             return range.begin <= begin && end <= range.end && range.tick >= tick;
         })) {
         return;
+    }
+    if (exact) {
+        const auto merged = std::remove_if(ranges.begin(), ranges.end(), [&](const auto& range) {
+            if (range.tick != tick || range.end < begin || end < range.begin) {
+                return false;
+            }
+            begin = (std::min)(begin, range.begin);
+            end = (std::max)(end, range.end);
+            return true;
+        });
+        ranges.erase(merged, ranges.end());
     }
     ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
                                 [&](const TickedRange& range) {
@@ -42,7 +54,7 @@ inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick) {
                                 }),
                  ranges.end());
     ranges.push_back(TickedRange{begin, end, tick});
-    if (ranges.size() <= MaxTickedRanges) {
+    if (exact || ranges.size() <= MaxTickedRanges) {
         return;
     }
     std::ranges::sort(ranges, {}, &TickedRange::begin);
@@ -75,7 +87,7 @@ inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick) {
 /// lands later, over them otherwise). Bytes an image no newer wrote are the write-back's to land,
 /// but those it keeps for other data now hold that image's.
 template <typename Download>
-void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick) {
+void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick, bool exact = false) {
     begin = (std::max)(begin, download.cpu_addr);
     end = (std::min)(end, download.cpu_addr + download.size);
     if (begin >= end) {
@@ -85,11 +97,11 @@ void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick) {
     if (download.tick >= tick) {
         for (const auto& [keep_begin, keep_end] : download.keep) {
             NoteTick(download.keep_ticks, (std::max)(keep_begin, begin),
-                     (std::min)(keep_end, end), tick);
+                     (std::min)(keep_end, end), tick, exact);
         }
         return;
     }
-    NoteTick(download.keep_ticks, begin, end, tick);
+    NoteTick(download.keep_ticks, begin, end, tick, exact);
     if (std::ranges::any_of(download.keep, [&](const auto& range) {
             return range.first <= begin && end <= range.second;
         })) {

@@ -824,6 +824,7 @@ private:
     u64 join_writeback_reuses{};
     void WriteBackBadOverlaps(ImageId new_image_id);
     [[nodiscard]] bool GobViewBytesReady(DAddr cpu_addr, size_t size);
+    struct RetainedImageKeeper;
     /// Collector write-backs waiting for the GPU: written to guest
     /// memory once their command buffer is done, except bytes the guest writes first; dropped if
     /// the memory is unmapped first. Their pages stay write-tracked meanwhile.
@@ -849,6 +850,8 @@ private:
         bool collector{};
         ImageId collector_source_id{};
         std::shared_ptr<Image> collector_source;
+        // The reserved keeper's tick is set when the source leaves the cache.
+        RetainedImageKeeper* collector_keeper{};
         WritebackChunks::Chunk collector_chunk{};
         u64 collector_cursor{};
         bool collector_copy_pending{};
@@ -874,7 +877,8 @@ private:
     [[nodiscard]] bool WritebackWouldReload(const ImageBase& image);
     /// Whether a write-back still waiting writes to [cpu_addr, cpu_addr + size): its GPU data
     /// is not in guest memory yet.
-    [[nodiscard]] bool WritebackPendingOver(DAddr cpu_addr, u64 size) const;
+    [[nodiscard]] bool WritebackPendingOver(DAddr cpu_addr, u64 size,
+                                            bool collector_only = false) const;
     void CancelAsyncOverlapDownloads(DAddr cpu_addr, u64 size);
     /// The guest wrote [cpu_addr, cpu_addr + size): waiting write-backs keep those bytes (they
     /// are newer) and still land the rest; one written all over is cancelled.

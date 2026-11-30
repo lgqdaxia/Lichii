@@ -44,11 +44,11 @@ size_t DeduplicatePendingImageDownloads(Downloads& downloads, Common::SlotVector
 
 // Keep the original image past slot reuse. The caller holds the returned reference until
 // the delete tick completes, since the download's fence may precede other uses of the image.
+// If a keeper already holds the moved image, share it with these downloads.
 template <class Image, class Downloads, class Batches>
 std::shared_ptr<Image> RetainPendingImageDownloads(Common::SlotId id, Image& image,
                                                   Downloads& pending, Batches& submitted,
-                                                  u64 tick) {
-    std::shared_ptr<Image> retained;
+                                                  u64 tick, std::shared_ptr<Image> retained = {}) {
     const auto retain = [&](auto& downloads) {
         for (auto& download : downloads) {
             if (!download.is_swizzle || download.object_id != id || download.retired_image) continue;
