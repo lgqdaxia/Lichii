@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -146,8 +147,10 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     return GetStagingBuffer(size, usage, deferred);
 }
 
-void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
+void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {
+    static_assert(std::is_nothrow_move_constructible_v<StagingBuffer>);
     StagingBuffers& cache_level = GetCache(ref.usage)[ref.log2_level];
+    ASSERT(cache_level.entries.size() < cache_level.entries.capacity());
     auto node = cache_level.deferred.extract(ref.index);
     ASSERT(!node.empty());
     node.mapped().tick = Now();
@@ -316,10 +319,18 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     };
     const StagingBufferRef ref = entry.Ref();
     StagingBuffers& cache_level = GetCache(usage)[log2_size];
+    // Keep a return slot for every deferred buffer. FreeDeferred can run from a scope guard
+    // before the GPU is done, so returning a checked-out buffer must not allocate.
+    auto& entries = cache_level.entries;
+    const size_t needed = entries.size() + cache_level.deferred.size() + 1;
+    if (needed > entries.capacity()) {
+        const size_t growth = (std::min)(entries.capacity() * 2, entries.max_size());
+        entries.reserve((std::max)(needed, growth));
+    }
     if (deferred) {
         cache_level.deferred.emplace(entry.index, std::move(entry));
     } else {
-        cache_level.entries.push_back(std::move(entry));
+        entries.push_back(std::move(entry));
     }
     return ref;
 }

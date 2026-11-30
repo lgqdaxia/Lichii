@@ -44,7 +44,7 @@ public:
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
-    void FreeDeferred(StagingBufferRef& ref);
+    void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
