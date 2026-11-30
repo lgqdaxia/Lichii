@@ -128,6 +128,7 @@ struct TestRuntime {
     u64 completed_tick{};
     u64 freed_staging_tick{};
     u32 downloads{};
+    u32 image_downloads{};
     u32 unswizzle_uploads{};
     u32 waits{};
     bool allow_wait{};
@@ -152,6 +153,7 @@ struct TestImage : VideoCommon::ImageBase {
     TestImage& operator=(TestImage&&) = default;
     void DownloadMemory(const TestAsyncBuffer& map,
                         std::span<const VideoCommon::BufferImageCopy> copies) {
+        ++runtime->image_downloads;
         auto dest = map.mapped_span.subspan(map.offset);
         if (dest.size() >= gpu_bytes.size()) {
             std::ranges::copy(gpu_bytes, dest.begin());
@@ -294,6 +296,10 @@ struct TextureCacheTestAccess {
         image.gpu_bytes = std::move(bytes);
         image.flags &= ~ImageFlagBits::CpuModified;
         cache.MarkModification(image);
+    }
+    template <class C>
+    static bool GobBytesReady(C& cache, DAddr cpu, size_t size) {
+        return cache.GobViewBytesReady(cpu, size);
     }
     template <class C>
     static void PollWritebacks(C& cache) {
@@ -576,10 +582,13 @@ TEST_CASE("An evicted depth image survives slot reuse and intervening byte write
     }
     SECTION("Fully unmapping a pending image stops its remaining transfers") {
         const auto downloads = f.runtime.downloads;
+        const auto copies = f.runtime.image_downloads;
         cache.UnmapGPUMemory(f.memory->GetID(), gpu, size);
         f.runtime.completed_tick = f.runtime.current_tick++;
         Access::PollWritebacks(cache);
         CHECK(f.runtime.downloads == downloads);
+        CHECK(f.runtime.image_downloads == copies);
+        CHECK(Access::CollectorState(cache) == std::tuple{size_t{0}, u64{0}, size_t{0}});
         CHECK(f.bytes[size - 1] == 0);
         return;
     }
@@ -968,6 +977,171 @@ TEST_CASE("Queued collectors share staging only after the prior GPU copy and lan
     CHECK(std::all_of(f.bytes, f.bytes + size,
                       [cancelled](u8 byte) { return byte == (cancelled ? 0 : 0x31); }));
     CHECK(std::all_of(f.bytes + size, f.bytes + 2 * size, [](u8 byte) { return byte == 0x72; }));
+}
+
+TEST_CASE("A GOB readback waits for collectors over its source image",
+          "[video_core][texture_cache][collector_writeback]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    Fixture f{2 * size + 0x10000};
+    auto& cache = *f.cache;
+    u32 source_offset = size / 2;
+    SECTION("The view is disjoint, but its source crosses a pending collector") {}
+    SECTION("A disjoint source queues immediately") { source_offset = size; }
+
+    auto color = MakeInfo();
+    color.size = {4096, 2048, 1};
+    color.block = {0, 5, 0};
+    color.native_tiling = true;
+    const auto source = Access::Insert(cache, color, gpu + source_offset, cpu + source_offset);
+    Access::WriteGpu(cache, source, std::vector<u8>(size, 0x31));
+
+    auto depth = color;
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    const auto collector = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, collector, std::vector<u8>(size, 0x72));
+    REQUIRE(Access::CollectDownload(cache, collector));
+    Access::Delete(cache, collector);
+    Access::PollWritebacks(cache);
+    f.runtime.completed_tick = f.runtime.current_tick++;
+    Access::PollWritebacks(cache);
+    REQUIRE(f.bytes[0] == 0x72);
+    REQUIRE(f.bytes[size - 1] == 0);
+
+    const DAddr view = cpu + size + 4096;
+    CHECK_FALSE(Access::GobBytesReady(cache, view, 4096));
+    CHECK(f.runtime.downloads == (source_offset == size ? 2 : 1));
+    f.runtime.allow_wait = true;
+    Access::FinishWritebacks(cache);
+    CHECK(std::all_of(f.bytes, f.bytes + size, [](u8 byte) { return byte == 0x72; }));
+    if (source_offset < size) {
+        CHECK_FALSE(Access::GobBytesReady(cache, view, 4096));
+        Access::FinishWritebacks(cache);
+    }
+    CHECK(f.runtime.downloads == 2);
+    CHECK(std::all_of(f.bytes, f.bytes + size, [](u8 byte) { return byte == 0x72; }));
+    CHECK(std::all_of(f.bytes + size, f.bytes + source_offset + size,
+                      [](u8 byte) { return byte == 0x31; }));
+}
+
+TEST_CASE("A forced collector drain preserves write ticks across gaps between guest stores",
+          "[video_core][texture_cache][collector_writeback]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr u32 gap = size / 2;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    Fixture f{size + 0x10000};
+    auto& cache = *f.cache;
+    auto depth = MakeInfo();
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    depth.block = {0, 5, 0};
+    depth.native_tiling = true;
+    const auto collector = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, collector, std::vector<u8>(size, 0x26));
+    REQUIRE(Access::CollectDownload(cache, collector));
+    Access::Delete(cache, collector);
+
+    const auto info = MakeInfo();
+    const auto color = Access::Insert(cache, info, gpu + gap, cpu + gap);
+    const u32 color_size = CalculateGuestSizeInBytes(info);
+    REQUIRE(color_size == CalculateUnswizzledSizeBytes(info));
+    Access::WriteGpu(cache, color, std::vector<u8>(color_size, 0x9A));
+
+    // The closest pair of stores brackets the newer GPU-written image without touching it.
+    f.bytes[gap - 1] = 0xE7;
+    cache.WriteMemory(cpu + gap - 1, 1);
+    for (u32 i = 0; i < 32; ++i) {
+        const auto offset = gap + color_size + i * 0x10000;
+        f.bytes[offset] = 0xE7;
+        cache.WriteMemory(cpu + offset, 1);
+    }
+
+    f.runtime.allow_wait = true;
+    cache.DownloadMemory(cpu + gap, 1);
+    CHECK(std::all_of(f.bytes + gap, f.bytes + gap + color_size,
+                      [](u8 byte) { return byte == 0x9A; }));
+    CHECK(f.bytes[gap - 1] == 0xE7);
+    for (u32 i = 0; i < 32; ++i) {
+        CHECK(f.bytes[gap + color_size + i * 0x10000] == 0xE7);
+    }
+}
+
+TEST_CASE("Partial unmaps covering the rest of a collector stop further copies",
+          "[video_core][texture_cache][collector_writeback]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr u32 first_chunk = 2U << 20;
+    constexpr u32 split = size / 2;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    Fixture f{size + 0x10000};
+    auto& cache = *f.cache;
+    auto depth = MakeInfo();
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    depth.block = {0, 5, 0};
+    depth.native_tiling = true;
+    const auto collector = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, collector, std::vector<u8>(size, 0x26));
+    REQUIRE(Access::CollectDownload(cache, collector));
+    Access::Delete(cache, collector);
+    Access::PollWritebacks(cache);
+    f.runtime.completed_tick = f.runtime.current_tick++;
+    Access::PollWritebacks(cache);
+    REQUIRE(f.bytes[first_chunk - 1] == 0x26);
+    REQUIRE(f.bytes[first_chunk] == 0);
+
+    const auto copies = f.runtime.image_downloads;
+    cache.UnmapMemory(cpu + first_chunk, split - first_chunk);
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu + split, size - split);
+    Access::PollWritebacks(cache);
+    CHECK(Access::CollectorState(cache) == std::tuple{size_t{1}, u64{size}, size_t{1}});
+    CHECK(f.runtime.image_downloads == copies);
+
+    f.runtime.completed_tick = f.runtime.current_tick++;
+    Access::PollWritebacks(cache);
+    CHECK(Access::CollectorState(cache) == std::tuple{size_t{0}, u64{0}, size_t{0}});
+    CHECK(f.runtime.image_downloads == copies);
+    CHECK(f.runtime.waits == 0);
+    CHECK(f.bytes[first_chunk - 1] == 0x26);
+    CHECK(f.bytes[first_chunk] == 0);
+}
+
+TEST_CASE("A collector cancelled before its first copy respects the source delete tick",
+          "[video_core][texture_cache][collector_writeback][image_lifetime]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    Fixture f{size + 0x10000};
+    auto& cache = *f.cache;
+    auto depth = MakeInfo();
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    depth.block = {0, 5, 0};
+    depth.native_tiling = true;
+    const auto collector = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, collector, std::vector<u8>(size, 0x26));
+    Access::Image(cache, collector).lifetime = std::make_shared<int>();
+    const std::weak_ptr<int> lifetime = Access::Image(cache, collector).lifetime;
+    REQUIRE(Access::CollectDownload(cache, collector));
+    Access::Delete(cache, collector);
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu, size);
+    Access::PollWritebacks(cache);
+    CHECK_FALSE(lifetime.expired());
+    CHECK(f.runtime.image_downloads == 0);
+    CHECK(f.runtime.waits == 0);
+
+    f.runtime.completed_tick = f.runtime.current_tick++;
+    cache.TickFrame();
+    CHECK(lifetime.expired());
+    CHECK(Access::CollectorState(cache) == std::tuple{size_t{0}, u64{0}, size_t{0}});
+    CHECK(f.runtime.image_downloads == 0);
 }
 
 TEST_CASE("Async image downloads and the delete tick both hold the image alive",
