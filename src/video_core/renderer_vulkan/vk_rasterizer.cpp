@@ -2810,6 +2810,16 @@ void RasterizerVulkan::DrawTexture() {
                                     .y = ScaleSrc(draw_texture_state.src_y1)}};
     Extent3D src_size = {static_cast<u32>(ScaleSrc(texture.size.width)),
                          static_cast<u32>(ScaleSrc(texture.size.height)), texture.size.depth};
+    if (texture.RenderTarget() == VK_NULL_HANDLE || texture.ImageHandle() == VK_NULL_HANDLE) {
+        // A source view whose creation failed has no handle: the blit would write a null image
+        // into its combined image sampler.
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+            LOG_WARNING(Render_Vulkan, "Draw skipped (texture source has no view): {}x{}",
+                        src_size.width, src_size.height);
+        }
+        return;
+    }
     blit_image.BlitColor(framebuffer, texture.RenderTarget(), texture.ImageHandle(),
                          sampler->Handle(), dst_region, src_region, src_size);
 }
@@ -3020,7 +3030,7 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
     }
 
     std::scoped_lock lock{texture_cache.mutex};
-    texture_cache.UpdateRenderTargets(true);
+    texture_cache.UpdateRenderTargets(true, layer_count);
     const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
     if (frame_dump.Capturing()) {
         FrameDumpPass(framebuffer);
@@ -3144,9 +3154,12 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                               !can_defer_clear && regs.zpass_pixel_count_enable);
     UpdateViewportsState(regs);
 
-    const u32 color_attachment = regs.clear_surface.RT;
-    if (use_color && framebuffer->HasAspectColorBit(color_attachment)) {
-        const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(regs.rt[color_attachment].format);
+    // The guest's RT slot is not the framebuffer's attachment index: a slot with no view is left
+    // out of the attachments, so clearing the guest index would hit another slot's target.
+    const std::optional<u32> color_attachment = framebuffer->ColorAttachment(regs.clear_surface.RT);
+    if (use_color && color_attachment && framebuffer->HasAspectColorBit(regs.clear_surface.RT)) {
+        const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(
+            regs.rt[regs.clear_surface.RT].format);
         bool is_integer = IsPixelFormatInteger(format);
         bool is_signed = IsPixelFormatSignedInteger(format);
         size_t int_size = PixelComponentSizeBitsInteger(format);
@@ -3163,12 +3176,15 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
 
         if (color_full_channels) {
             if (can_defer_clear) {
-                scheduler.DeferColorClear(framebuffer, color_attachment, clear_value);
+                // Deferred clears are keyed by guest slot: their load-op mask and values are read
+                // per slot of the render pass key.
+                scheduler.DeferColorClear(framebuffer, regs.clear_surface.RT, clear_value);
             } else {
-                scheduler.Record([color_attachment, clear_value, clear_rect](vk::CommandBuffer cmdbuf) {
+                scheduler.Record([attachment_index = *color_attachment, clear_value,
+                                  clear_rect](vk::CommandBuffer cmdbuf) {
                     const VkClearAttachment attachment{
                         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .colorAttachment = color_attachment,
+                        .colorAttachment = attachment_index,
                         .clearValue = clear_value,
                     };
                     cmdbuf.ClearAttachments(attachment, clear_rect);
@@ -3981,7 +3997,9 @@ bool RasterizerVulkan::Nx2ListSlotsSupported() const {
     // A direct dispatch skips a grid over the device's limits; an indirect one must not get one.
     // The slot's height and depth are 16 bits, and a width over 31 bits is no culling result.
     const std::array<u32, 3> max_dim{device.GetMaxComputeWorkGroupCount()};
-    const bool fits = max_dim[0] >= 0x7fffffffU && max_dim[1] >= 0xffffU && max_dim[2] >= 0xffffU;
+    // MoltenVK reports 2^30 groups here, its placeholder for a limit Metal does not define.
+    const u32 min_width = device.IsMoltenVK() ? 0x40000000U : 0x7fffffffU;
+    const bool fits = max_dim[0] >= min_width && max_dim[1] >= 0xffffU && max_dim[2] >= 0xffffU;
     if (static std::atomic<bool> logged{}; !fits && !logged.exchange(true)) {
         LOG_WARNING(Render_Vulkan,
                     "Nx2 list indirect off: the device dispatches at most {}x{}x{} groups",
