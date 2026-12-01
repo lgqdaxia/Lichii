@@ -186,18 +186,9 @@ bool GRenderWindow::IsShown() const {
     return !isMinimized();
 }
 
-// On Qt 5.0+, this correctly gets the size of the framebuffer (pixels).
-//
-// Older versions get the window size (density independent pixels),
-// and hence, do not support DPI scaling ("retina" displays).
-// The result will be a viewport that is smaller than the extent of the window.
 void GRenderWindow::OnFramebufferSizeChanged() {
-    // Screen changes potentially incur a change in screen DPI, hence we should update the
-    // framebuffer size
-    const qreal pixel_ratio = windowPixelRatio();
-    const u32 width = this->width() * pixel_ratio;
-    const u32 height = this->height() * pixel_ratio;
-    UpdateCurrentFramebufferLayout(width, height);
+    const auto framebuffer_size = size() * windowPixelRatio();
+    UpdateCurrentFramebufferLayout(framebuffer_size.width(), framebuffer_size.height());
 }
 
 void GRenderWindow::BackupGeometry() {

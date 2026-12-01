@@ -52,6 +52,10 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01003EC027CC8000 | Deep Rock Galactic: Survivor (Switch 1) |
 | 01001F5010DFA000 | Pokémon Legends: Arceus (Switch 1) |
 | 01006A800016E000 | Super Smash Bros. Ultimate (Switch 1) |
+| 01003BC0000A0000 | Splatoon 2 (US) |
+| 0100F8F0000A2000 | Splatoon 2 (EU) |
+| 01003C700009C000 | Splatoon 2 (JP) |
+| 0100C2500FC20000 | Splatoon 3 (all regions) |
 | 01005D2011EA8000 | Kingdom Hearts: Melody of Memory (Switch 1) |
 | 0100F43008C44000 | Pokémon Legends Z-A |
 | 0400FF500E34A001 | Xenoblade Chronicles: Definitive Edition - Nintendo Switch 2 Edition |

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -400,6 +402,36 @@ struct TextureCacheTestAccess {
         return cache.slot_images[id];
     }
     template <class C>
+    static void ScheduleDecode(C& cache, ImageId id, size_t bytes) {
+        cache.slot_images[id].flags |= ImageFlagBits::IsDecoding;
+        cache.slot_images[id].flags &= ~ImageFlagBits::CpuModified;
+        auto decode = std::make_unique<AsyncDecodeContext>();
+        decode->image_id = id;
+        auto* context = decode.get();
+        cache.async_decodes.push_back(std::move(decode));
+        cache.ScheduleAsyncDecode(context, bytes, {}, cache.slot_images[id].info, {});
+    }
+    template <class C>
+    static void QueueDecode(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        image.flags &= ~ImageFlagBits::CpuModified;
+        image.flags |= ImageFlagBits::Converted | ImageFlagBits::ZeroFilled;
+        cache.QueueAsyncDecode(image, id);
+    }
+    template <class C>
+    static void BlockDecoder(C& cache, std::latch& release) {
+        cache.texture_decode_worker.QueueWork([&release] { release.wait(); });
+    }
+    template <class C>
+    static void WaitForDecodes(C& cache) {
+        cache.texture_decode_worker.WaitForRequests();
+    }
+    template <class C>
+    static void ApplyDecodes(C& cache) {
+        cache.TickAsyncDecode();
+        CHECK(cache.async_decodes.empty());
+    }
+    template <class C>
     static ImageViewId View(C& cache, ImageId id, ImageViewType type = ImageViewType::e2D) {
         const auto& info = cache.slot_images[id].info;
         return cache.FindOrEmplaceImageView(id, ImageViewInfo{type, info.format});
@@ -504,6 +536,47 @@ struct Fixture {
 };
 
 } // namespace
+
+TEST_CASE("Async texture allocation failure retires without uploading",
+          "[video_core][texture_cache][async_decode_oom]") {
+    using VideoCommon::ImageFlagBits;
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.size = {4, 4, 1};
+    f.bytes[0] = 0xFC;
+    f.bytes[1] = 0xFD;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    auto target = id;
+
+    {
+        Access::BlockDecoder(cache, release);
+        SCOPE_EXIT { release.count_down(); };
+        Access::ScheduleDecode(cache, id, std::numeric_limits<size_t>::max());
+        SECTION("A later decode for another image still uploads") {
+            target = Access::Insert(cache, info, 0x104000, 0x14000);
+        }
+        SECTION("A newer decode for the same image supersedes the failure") {}
+        SECTION("Deletion cancels the failed job before slot reuse") {
+            Access::Delete(cache, id);
+            REQUIRE(Access::Insert(cache, info, 0x108000, 0x18000) == id);
+            target = Access::Insert(cache, info, 0x104000, 0x14000);
+            Access::Image(cache, id).flags &= ~ImageFlagBits::CpuModified;
+        }
+        Access::QueueDecode(cache, target);
+    }
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{Access::Image(cache, target).gpu_addr});
+    CHECK_FALSE(True(Access::Image(cache, target).flags & ImageFlagBits::IsDecoding));
+    CHECK_FALSE(True(Access::Image(cache, target).flags & ImageFlagBits::CpuModified));
+    CHECK_FALSE(True(Access::Image(cache, id).flags & ImageFlagBits::IsDecoding));
+    const bool retry = target != id && Access::Image(cache, id).gpu_addr == 0x100000;
+    CHECK(True(Access::Image(cache, id).flags & ImageFlagBits::CpuModified) == retry);
+}
 
 TEST_CASE("An evicted depth image survives slot reuse and intervening byte writes",
           "[video_core][texture_cache][collector_writeback]") {
