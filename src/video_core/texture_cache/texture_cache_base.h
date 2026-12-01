@@ -53,6 +53,7 @@
 #include "video_core/texture_cache/stale_pages.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/texture_cache/collector_writeback_ranges.h"
 #include "video_core/texture_cache/writeback_chunks.h"
 #include "video_core/texture_cache/writeback_ranges.h"
 #include "video_core/textures/texture.h"
@@ -866,16 +867,18 @@ private:
     void FinishAsyncOverlapDownloads(bool wait_all);
     enum class CollectorQueueResult { Unsupported, Deferred, Queued };
     CollectorQueueResult QueueCollectorDownload(ImageId image_id);
-    void SubmitCollectorChunk(AsyncOverlapDownload& download, u64 budget);
+    void SubmitCollectorChunk(AsyncOverlapDownload& download);
     void LandCollectorChunk(AsyncOverlapDownload& download);
     u64 collector_held_bytes{};
     size_t collector_count{};
     std::vector<u8> collector_scratch;
+    CollectorWritebackRanges collector_ranges;
+    void FinishCollectorRanges(DAddr begin, DAddr end);
     static constexpr u64 CollectorChunkBytes = 4_MiB;
     static constexpr u64 CollectorMaxBytes = 512_MiB;
     /// After a write-back of [cpu_addr, cpu_addr + size) at modification tick `tick` landed,
     /// waiting or not: images over it the GPU did not write, with contents no newer, load it again.
-    void ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick);
+    void ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick, bool collector = false);
     /// Whether a write-back still waiting covers the image and would reload it when it lands
     /// (the image has not been GPU-written since that write-back's contents).
     [[nodiscard]] bool WritebackWouldReload(const ImageBase& image);

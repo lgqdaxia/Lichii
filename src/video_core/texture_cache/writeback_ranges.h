@@ -29,23 +29,11 @@ inline constexpr size_t MaxTickedRanges = 32;
 /// before holds all of it at a tick at least as new, and the ranges it holds all of at a tick no
 /// newer go. Past MaxTickedRanges, overlapping and touching ranges are merged, then the closest
 /// ones, each merged range at the newest of their ticks (it may then protect bytes between them).
-/// Collectors instead keep exact coverage, merging only touching or overlapping equal ticks.
-inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick, bool exact = false) {
+inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick) {
     if (begin >= end || std::ranges::any_of(ranges, [&](const TickedRange& range) {
             return range.begin <= begin && end <= range.end && range.tick >= tick;
         })) {
         return;
-    }
-    if (exact) {
-        const auto merged = std::remove_if(ranges.begin(), ranges.end(), [&](const auto& range) {
-            if (range.tick != tick || range.end < begin || end < range.begin) {
-                return false;
-            }
-            begin = (std::min)(begin, range.begin);
-            end = (std::max)(end, range.end);
-            return true;
-        });
-        ranges.erase(merged, ranges.end());
     }
     ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
                                 [&](const TickedRange& range) {
@@ -54,7 +42,7 @@ inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick, boo
                                 }),
                  ranges.end());
     ranges.push_back(TickedRange{begin, end, tick});
-    if (exact || ranges.size() <= MaxTickedRanges) {
+    if (ranges.size() <= MaxTickedRanges) {
         return;
     }
     std::ranges::sort(ranges, {}, &TickedRange::begin);
@@ -87,7 +75,7 @@ inline void NoteTick(TickedRanges& ranges, DAddr begin, DAddr end, u64 tick, boo
 /// lands later, over them otherwise). Bytes an image no newer wrote are the write-back's to land,
 /// but those it keeps for other data now hold that image's.
 template <typename Download>
-void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick, bool exact = false) {
+void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick) {
     begin = (std::max)(begin, download.cpu_addr);
     end = (std::min)(end, download.cpu_addr + download.size);
     if (begin >= end) {
@@ -97,11 +85,11 @@ void KeepNewerBytes(Download& download, DAddr begin, DAddr end, u64 tick, bool e
     if (download.tick >= tick) {
         for (const auto& [keep_begin, keep_end] : download.keep) {
             NoteTick(download.keep_ticks, (std::max)(keep_begin, begin),
-                     (std::min)(keep_end, end), tick, exact);
+                     (std::min)(keep_end, end), tick);
         }
         return;
     }
-    NoteTick(download.keep_ticks, begin, end, tick, exact);
+    NoteTick(download.keep_ticks, begin, end, tick);
     if (std::ranges::any_of(download.keep, [&](const auto& range) {
             return range.first <= begin && end <= range.second;
         })) {
@@ -126,8 +114,7 @@ void CapPageRecords(Records& records, DAddr page_begin, DAddr page_end) {
         const auto& record = records[index];
         const DAddr begin = (std::max)(record.begin, page_begin);
         const DAddr end = (std::min)(record.end, page_end);
-        // A capped page plus the one record being inserted needs no heap allocation.
-        boost::container::small_vector<std::pair<DAddr, DAddr>, MaxPageRecords + 1> cover;
+        boost::container::small_vector<std::pair<DAddr, DAddr>, 16> cover;
         for (size_t other = 0; other < records.size(); ++other) {
             const auto& range = records[other];
             if (other != index && range.tick >= record.tick && (record.lost || !range.lost) &&
@@ -207,15 +194,15 @@ void AppendNewerLanded(Keep& keep, const Records& records, DAddr begin, DAddr en
 template <typename Ranges>
 void MergeRanges(Ranges& ranges) {
     std::ranges::sort(ranges);
-    Ranges merged;
+    auto out = ranges.begin();
     for (const auto& range : ranges) {
-        if (!merged.empty() && range.first <= merged.back().second) {
-            merged.back().second = (std::max)(merged.back().second, range.second);
+        if (out != ranges.begin() && range.first <= (out - 1)->second) {
+            (out - 1)->second = (std::max)((out - 1)->second, range.second);
         } else {
-            merged.push_back(range);
+            *out++ = range;
         }
     }
-    ranges = std::move(merged);
+    ranges.erase(out, ranges.end());
 }
 
 } // namespace VideoCommon::WritebackRanges

@@ -392,6 +392,7 @@ add_library(video_core STATIC
     texture_cache/formatter.cpp
     texture_cache/formatter.h
     texture_cache/format_lookup_table.cpp
+    texture_cache/collector_writeback_ranges.h
     texture_cache/format_lookup_table.h
     texture_cache/image_base.cpp
     texture_cache/image_base.h
