@@ -608,19 +608,20 @@ bool TextureCache<P>::OverlapHasNewerData(ImageId image_id, const ImageBase& ima
             last_cover_lost |= range.lost;
         }
     }
+    collector_ranges.ForEachLanded(begin, end, [&](DAddr first, DAddr last, u64 data_tick,
+                                                    u64 source_size) {
+        if (data_tick > tick || (source_size != 0 && source_size < image.guest_size_bytes &&
+                                 data_tick > image.load_tick)) {
+            keep.emplace_back(first, last);
+            if (keep_ticks != nullptr) {
+                WritebackRanges::NoteTick(*keep_ticks, first, last, data_tick);
+            }
+        }
+    });
     if (keep.empty()) {
         return false;
     }
-    std::ranges::sort(keep);
-    KeepRanges merged;
-    for (const auto& range : keep) {
-        if (!merged.empty() && range.first <= merged.back().second) {
-            merged.back().second = (std::max)(merged.back().second, range.second);
-        } else {
-            merged.push_back(range);
-        }
-    }
-    keep = std::move(merged);
+    WritebackRanges::MergeRanges(keep);
     if (keep.size() == 1 && keep.front().first == begin && keep.front().second == end) {
         ++overlap_download_skips;
         keep.clear();
@@ -692,7 +693,12 @@ auto TextureCache<P>::QueueCollectorDownload(ImageId image_id) -> CollectorQueue
         // Do not publish a collector then allocate keep ranges in other pending downloads.
         // Non-collector overlaps use the existing synchronous path; collector overlaps are
         // retained by the GC until their pending write-back finishes.
-        if (WritebackPendingOver(image.cpu_addr, image.guest_size_bytes)) {
+        if (std::ranges::any_of(async_overlap_downloads, [&](const auto& pending) {
+                // A cancelled collector still owns these boundaries until its GPU copy retires.
+                return (pending.collector || !pending.cancelled) &&
+                       pending.cpu_addr < image.cpu_addr_end &&
+                       image.cpu_addr < pending.cpu_addr + pending.size;
+            })) {
             return CollectorQueueResult::Unsupported;
         }
         const auto memory = AddressSpaceMemory(image.address_space);
@@ -735,29 +741,13 @@ auto TextureCache<P>::QueueCollectorDownload(ImageId image_id) -> CollectorQueue
             .copies = {},
             .map = *map,
             .cancelled = false,
-            .keep = std::move(keep),
             .tick = image.modification_tick,
             .address_space = image.address_space,
             .collector = true,
             .collector_source_id = image_id,
         };
-        // Reserve history before publishing the queue entry or its cached-page reference.
-        // A failed reserve may change capacity, but leaves every existing record unchanged.
-        const DAddr first_page = image.cpu_addr >> OverlapPageBits;
-        const DAddr last_page = (image.cpu_addr + image.guest_size_bytes - 1) >> OverlapPageBits;
-        std::vector<DAddr> new_ticks;
-        std::vector<DAddr> new_ranges;
-        new_ticks.reserve(last_page - first_page + 1);
-        new_ranges.reserve(last_page - first_page + 1);
-        // The first large collector can add tens of thousands of pages. Allocate its empty
-        // tables once instead of repeatedly rehashing during the transactional insertion.
-        // Existing tables may already hold these pages; do not reserve duplicate capacity.
-        if (overlap_writeback_ticks.empty()) {
-            overlap_writeback_ticks.reserve(last_page - first_page + 1);
-        }
-        if (overlap_writeback_ranges.empty()) {
-            overlap_writeback_ranges.reserve(last_page - first_page + 1);
-        }
+        const DAddr begin = image.cpu_addr;
+        const DAddr end = begin + image.guest_size_bytes;
         bool enqueued = false;
         bool keeper_reserved = false;
         bool committed = false;
@@ -769,26 +759,19 @@ auto TextureCache<P>::QueueCollectorDownload(ImageId image_id) -> CollectorQueue
                 if (keeper_reserved) {
                     retained_image_keepers.pop_back();
                 }
-                for (DAddr page : new_ticks) {
-                    overlap_writeback_ticks.erase(page);
-                }
-                for (DAddr page : new_ranges) {
-                    overlap_writeback_ranges.erase(page);
-                }
+                FinishCollectorRanges(begin, end);
             }
         };
-        for (DAddr page = first_page; page <= last_page; ++page) {
-            const bool tick_inserted = overlap_writeback_ticks.try_emplace(page).second;
-            if (tick_inserted) {
-                new_ticks.push_back(page);
-            }
-            const auto [ranges_it, ranges_inserted] = overlap_writeback_ranges.try_emplace(page);
-            if (ranges_inserted) {
-                new_ranges.push_back(page);
-            }
-            auto& records = ranges_it->second;
-            ASSERT(records.size() <= WritebackRanges::MaxPageRecords);
-            records.reserve(records.size() + 1);
+        // Reserve chunk boundaries, without recording a single byte as written. A store or
+        // partial unmap later prepares its own boundaries before it changes the keep flags.
+        for (u64 offset = 0; offset < image.guest_size_bytes;) {
+            const auto part = WritebackChunks::Next(layout, offset, CollectorChunkBytes);
+            ASSERT(part.has_value());
+            collector_ranges.Prepare(begin + offset, begin + offset + part->guest_size);
+            offset += part->guest_size;
+        }
+        for (const auto& [first_kept, last_kept] : keep) {
+            collector_ranges.Keep(first_kept, last_kept);
         }
         // Secure both owners before GC unregisters the image. The keeper is armed at deletion.
         download.collector_source = std::make_shared<Image>(NullImageParams{});
@@ -803,9 +786,6 @@ auto TextureCache<P>::QueueCollectorDownload(ImageId image_id) -> CollectorQueue
         const auto allocation_end = trace ? std::chrono::steady_clock::now() : start;
         device_memory.UpdatePagesCachedCount(image.cpu_addr, image.guest_size_bytes, 1);
         const auto pages_end = trace ? std::chrono::steady_clock::now() : start;
-        // Existing nodes and reserved vectors, including CapPageRecords' bounded scratch, do not
-        // allocate here. Only now may the image be detached and the queue own its page reference.
-        NoteOverlapWriteback(image);
         collector_held_bytes += image.guest_size_bytes;
         ++collector_count;
         committed = true;
@@ -831,7 +811,7 @@ auto TextureCache<P>::QueueCollectorDownload(ImageId image_id) -> CollectorQueue
 }
 
 template <class P>
-void TextureCache<P>::SubmitCollectorChunk(AsyncOverlapDownload& download, u64 budget) {
+void TextureCache<P>::SubmitCollectorChunk(AsyncOverlapDownload& download) {
     if constexpr (requires { runtime.CurrentTick(); }) {
         const bool trace = TextureCacheTrace();
         const auto start =
@@ -839,7 +819,7 @@ void TextureCache<P>::SubmitCollectorChunk(AsyncOverlapDownload& download, u64 b
         const auto& info = download.info;
         const WritebackChunks::Layout layout{info.size.width, info.size.height, 2,
                                              info.block.height};
-        const auto chunk = WritebackChunks::Next(layout, download.collector_cursor, budget);
+        const auto chunk = WritebackChunks::Next(layout, download.collector_cursor, CollectorChunkBytes);
         ASSERT(chunk.has_value());
         const u64 linear_size = u64{chunk->width} * chunk->height * 2;
         ASSERT(download.map.mapped_span.size() >= linear_size);
@@ -875,29 +855,13 @@ void TextureCache<P>::LandCollectorChunk(AsyncOverlapDownload& download) {
     const DAddr begin = download.cpu_addr + chunk.guest_offset;
     const DAddr end = begin + chunk.guest_size;
     collector_scratch.resize(chunk.guest_size);
-    WritebackRanges::MergeRanges(download.keep);
-    // Only the final, partial GOB band needs the old padding. Kept bytes can include unmapped
-    // memory, so neither read nor write them. Full bands need no guest read at all.
+    // Only the final, partial GOB band needs the old padding. Unmapped and guest-written
+    // ranges are excluded from both the padding read and the actual write.
     if (u64{chunk.width} * chunk.height * 2 != chunk.guest_size) {
-        DAddr cursor = begin;
-        for (const auto& [keep_begin, keep_end] : download.keep) {
-            if (keep_begin >= end) {
-                break;
-            }
-            if (keep_end <= cursor) {
-                continue;
-            }
-            const DAddr next = (std::min)(keep_begin, end);
-            if (cursor < next) {
-                device_memory.ReadBlockUnsafe(cursor, collector_scratch.data() + (cursor - begin),
-                                              next - cursor);
-            }
-            cursor = (std::max)(cursor, (std::min)(keep_end, end));
-        }
-        if (cursor < end) {
-            device_memory.ReadBlockUnsafe(cursor, collector_scratch.data() + (cursor - begin),
-                                          end - cursor);
-        }
+        collector_ranges.ForEachWritable(begin, end, [&](DAddr first, DAddr last) {
+            device_memory.ReadBlockUnsafe(first, collector_scratch.data() + (first - begin),
+                                          last - first);
+        });
     }
     const auto& info = download.info;
     const WritebackChunks::Layout layout{info.size.width, info.size.height, 2, info.block.height};
@@ -906,27 +870,11 @@ void TextureCache<P>::LandCollectorChunk(AsyncOverlapDownload& download) {
     ASSERT(swizzled);
     // Do not save/restore guest-written bytes: a pre-store CPU notification may be followed
     // by the actual store while this queue lands. Never touching those bytes preserves both.
-    DAddr cursor = begin;
-    for (const auto& [keep_begin, keep_end] : download.keep) {
-        if (keep_begin >= end) {
-            break;
-        }
-        if (keep_end <= cursor) {
-            continue;
-        }
-        const DAddr next = (std::min)(keep_begin, end);
-        if (cursor < next) {
-            device_memory.WriteBlockUnsafe(cursor, collector_scratch.data() + (cursor - begin),
-                                           next - cursor);
-            ClearStale(cursor, next - cursor);
-        }
-        cursor = (std::max)(cursor, (std::min)(keep_end, end));
-    }
-    if (cursor < end) {
-        device_memory.WriteBlockUnsafe(cursor, collector_scratch.data() + (cursor - begin),
-                                       end - cursor);
-        ClearStale(cursor, end - cursor);
-    }
+    collector_ranges.ForEachWritable(begin, end, [&](DAddr first, DAddr last) {
+        device_memory.WriteBlockUnsafe(first, collector_scratch.data() + (first - begin), last - first);
+        collector_ranges.Land(first, last, download.tick, download.size);
+        ClearStale(first, last - first);
+    });
     download.collector_cursor += chunk.guest_size;
     if (trace) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -941,7 +889,6 @@ template <class P>
 void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
     if constexpr (requires { runtime.CurrentTick(); }) {
         u64 cpu_budget = CollectorChunkBytes;
-        u64 gpu_budget = CollectorChunkBytes;
         while (!async_overlap_downloads.empty()) {
             auto& download = async_overlap_downloads.front();
             const bool pending = !download.collector || download.collector_copy_pending;
@@ -955,16 +902,14 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
             if (!download.cancelled && memory == nullptr) {
                 download.cancelled = true;
                 ++async_overlap_cancels;
-                NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+                if (!download.collector) {
+                    NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+                }
             }
             if (download.collector) {
-                // A series of partial unmaps can leave the entire unlanded suffix kept.
                 const auto has_remaining_bytes = [&] {
-                    const DAddr begin = download.cpu_addr + download.collector_cursor;
-                    const DAddr end = download.cpu_addr + download.size;
-                    return begin < end && std::ranges::none_of(download.keep, [&](const auto& keep) {
-                        return keep.first <= begin && end <= keep.second;
-                    });
+                    return collector_ranges.HasWritable(download.cpu_addr + download.collector_cursor,
+                                                        download.cpu_addr + download.size);
                 };
                 bool trace_tail = false;
                 std::chrono::steady_clock::time_point tail_begin{};
@@ -986,11 +931,8 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
                     download.collector_copy_pending = false;
                 }
                 if (!download.cancelled && has_remaining_bytes()) {
-                    if (!wait_all && gpu_budget == 0) {
-                        break;
-                    }
-                    SubmitCollectorChunk(download, wait_all ? CollectorChunkBytes : gpu_budget);
-                    gpu_budget -= (std::min)(gpu_budget, download.collector_chunk.guest_size);
+                    // Normal polling submits at most one prepared chunk.
+                    SubmitCollectorChunk(download);
                     if (!wait_all) {
                         break;
                     }
@@ -1001,9 +943,11 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
                     tail_begin = std::chrono::steady_clock::now();
                 }
                 const auto staging_end = trace_tail ? std::chrono::steady_clock::now() : tail_begin;
-                if (!download.cancelled) {
-                    ReloadUnderLanded(download.cpu_addr, download.size, download.tick);
+                if (download.collector_cursor != 0) {
+                    ReloadUnderLanded(download.cpu_addr, download.collector_cursor, download.tick,
+                                      /*collector=*/true);
                 }
+                FinishCollectorRanges(download.cpu_addr, download.cpu_addr + download.size);
                 collector_held_bytes -= download.size;
                 --collector_count;
                 if (trace_tail) {
@@ -1032,6 +976,19 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
                 }
             } else {
                 if (!download.cancelled) {
+                    // An older whole-image copy may have queued behind a collector that has
+                    // now landed. Preserve only the bytes that reached memory.
+                    const auto previous = download.keep.size();
+                    collector_ranges.ForEachLanded(
+                        download.cpu_addr, download.cpu_addr + download.size,
+                        [&](DAddr begin, DAddr end, u64 tick, u64) {
+                            if (tick > download.tick) {
+                                download.keep.emplace_back(begin, end);
+                            }
+                        });
+                    if (download.keep.size() != previous) {
+                        WritebackRanges::MergeRanges(download.keep);
+                    }
                     SwizzleKeeping(*memory, download.gpu_addr, download.info, download.copies,
                                    download.map.mapped_span, download.keep);
                     if (download.gob_view) {
@@ -1045,6 +1002,19 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
             async_overlap_downloads.pop_front();
         }
     }
+}
+
+template <class P>
+void TextureCache<P>::FinishCollectorRanges(DAddr begin, DAddr end) {
+    bool keep_begin = false;
+    bool keep_end = false;
+    for (const auto& other : async_overlap_downloads) {
+        if (other.collector) {
+            keep_begin |= other.cpu_addr + other.size == begin;
+            keep_end |= other.cpu_addr == end;
+        }
+    }
+    collector_ranges.Finish(begin, end, keep_begin, keep_end);
 }
 
 template <class P>
@@ -1138,17 +1108,25 @@ bool TextureCache<P>::GobViewBytesReady(DAddr cpu_addr, size_t size) {
 }
 
 template <class P>
-void TextureCache<P>::ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick) {
-    // Images the GPU did not write loaded these pages before the data landed (made in the
-    // meantime by a join, or kept from before it): they load them again. Not one whose contents
-    // are newer than the landed data: a view made over a newer target took the target's pixels
-    // by a GPU copy without becoming GPU-modified, and reloading it put the older images' bytes in
-    // their place (The Duskbloods' 698x80 message banner band came out black or with other HUD
-    // text in it).
-    ForEachImageInRegion(cpu_addr, size, [tick](ImageId, ImageBase& image) {
-        if (False(image.flags & ImageFlagBits::GpuModified) && image.modification_tick <= tick) {
-            image.flags |= ImageFlagBits::CpuModified;
+void TextureCache<P>::ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick, bool collector) {
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
+        if (True(image.flags & ImageFlagBits::GpuModified) || image.modification_tick > tick) {
+            return;
         }
+        if (collector) {
+            bool landed = false;
+            ForEachWrittenRange(image, [&](DAddr first, DAddr last) {
+                collector_ranges.ForEachLanded((std::max)(first, cpu_addr),
+                                               (std::min)(last, cpu_addr + size),
+                                               [&](DAddr, DAddr, u64 data_tick, u64) {
+                                                   landed |= data_tick == tick;
+                                               });
+            });
+            if (!landed) {
+                return;
+            }
+        }
+        image.flags |= ImageFlagBits::CpuModified;
     });
 }
 
@@ -1195,25 +1173,19 @@ void TextureCache<P>::KeepGuestWrite(DAddr cpu_addr, u64 size) {
         const DAddr end = (std::min)(cpu_addr + size, download_end);
         // The guest's bytes are newer than every image's contents so far, and older than those
         // of images modified from now on.
-        WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1,
-                                  /*exact=*/download.collector);
+        if (download.collector) {
+            collector_ranges.NoteWrite(begin, end, modification_tick + 1, 0, true);
+            continue;
+        }
+        WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1);
         // Coalesce every overlapping or touching range (a write can bridge two), so the checks
         // below see the distinct ranges.
         auto& keep = download.keep;
         keep.emplace_back(begin, end);
-        std::ranges::sort(keep);
-        KeepRanges merged;
-        for (const auto& range : keep) {
-            if (!merged.empty() && range.first <= merged.back().second) {
-                merged.back().second = (std::max)(merged.back().second, range.second);
-            } else {
-                merged.push_back(range);
-            }
-        }
-        keep = std::move(merged);
+        WritebackRanges::MergeRanges(keep);
         const bool all_written = keep.size() == 1 && keep.front().first <= download.cpu_addr &&
                                  download_end <= keep.front().second;
-        if (all_written || (!download.collector && keep.size() > MaxGuestKeeps)) {
+        if (all_written || keep.size() > MaxGuestKeeps) {
             // Nothing (or too scattered a rest) to land: as before, a write-back that never lands.
             download.cancelled = true;
             ++async_overlap_cancels;
@@ -1231,15 +1203,14 @@ void TextureCache<P>::CancelAsyncOverlapDownloads(DAddr cpu_addr, u64 size) {
                                        cpu_addr + size < download.cpu_addr + download.size)) {
                 const DAddr begin = (std::max)(cpu_addr, download.cpu_addr);
                 const DAddr end = (std::min)(cpu_addr + size, download.cpu_addr + download.size);
-                download.keep.emplace_back(begin, end);
-                WritebackRanges::MergeRanges(download.keep);
-                WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1,
-                                          /*exact=*/true);
+                collector_ranges.Keep(begin, end);
                 continue;
             }
             download.cancelled = true;
             ++async_overlap_cancels;
-            NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+            if (!download.collector) {
+                NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+            }
         }
     }
 }
@@ -1257,15 +1228,14 @@ void TextureCache<P>::CancelAsyncOverlapDownloadsGpu(size_t as_id, GPUVAddr gpu_
                 const DAddr end = download.cpu_addr +
                                   (std::min)(gpu_addr + size, download.gpu_addr + download.size) -
                                   download.gpu_addr;
-                download.keep.emplace_back(begin, end);
-                WritebackRanges::MergeRanges(download.keep);
-                WritebackRanges::NoteTick(download.keep_ticks, begin, end, modification_tick + 1,
-                                          /*exact=*/true);
+                collector_ranges.Keep(begin, end);
                 continue;
             }
             download.cancelled = true;
             ++async_overlap_cancels;
-            NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+            if (!download.collector) {
+                NoteWritebackLost(download.cpu_addr, download.size, download.tick);
+            }
         }
     }
 }
@@ -1416,6 +1386,14 @@ bool TextureCache<P>::WrittenBackAlready(const ImageBase& image) const {
             return false;
         }
     }
+    bool overwritten = false;
+    collector_ranges.ForEachLanded(image.cpu_addr, image.cpu_addr + image.guest_size_bytes,
+                                   [&](DAddr, DAddr, u64 tick, u64) {
+                                       overwritten |= tick > image.modification_tick;
+                                   });
+    if (overwritten) {
+        return false;
+    }
     // ...and that write-back landed (it was not cancelled).
     const auto ranges = overlap_writeback_ranges.find(first_page);
     return ranges != overlap_writeback_ranges.end() &&
@@ -1481,9 +1459,18 @@ void TextureCache<P>::KeepInWaitingWritebacks(const ImageBase& image, u64 tick) 
     }
     ForEachWrittenRange(image, [&](DAddr begin, DAddr end) {
         for (AsyncOverlapDownload& download : async_overlap_downloads) {
-            if (!download.cancelled) {
-                WritebackRanges::KeepNewerBytes(download, begin, end, tick,
-                                                /*exact=*/download.collector);
+            if (download.cancelled) {
+                continue;
+            }
+            if (download.collector) {
+                const DAddr first = (std::max)(begin, download.cpu_addr);
+                const DAddr last = (std::min)(end, download.cpu_addr + download.size);
+                if (first < last) {
+                    collector_ranges.NoteWrite(first, last, tick, image.guest_size_bytes,
+                                               tick > download.tick);
+                }
+            } else {
+                WritebackRanges::KeepNewerBytes(download, begin, end, tick);
             }
         }
     });
@@ -1515,6 +1502,9 @@ void TextureCache<P>::NoteFlushed(const ImageBase& image, u64 tick) {
     KeepInWaitingWritebacks(image, tick);
     if (HasGuestRange(image)) {
         NoteOverlapWriteback(image, false, tick);
+        if (collector_count == 0 && !collector_ranges.Empty()) {
+            collector_ranges.Supersede(image.cpu_addr, image.cpu_addr_end, tick);
+        }
     }
 }
 
@@ -1522,20 +1512,13 @@ template <class P>
 void TextureCache<P>::KeepNewerLanded(const ImageBase& image, u64 tick, KeepRanges& keep,
                                       std::span<const WritebackRanges::TickedRange> queued) {
     keep.clear();
-    // Unlike a whole-image transfer, a collector can have visible bytes while still pending.
-    // Protect only its landed prefix from older synchronous or asynchronous snapshots.
-    if (collector_count != 0) {
+    if (!collector_ranges.Empty()) {
         ForEachWrittenRange(image, [&](DAddr begin, DAddr end) {
-            for (const auto& pending : async_overlap_downloads) {
-                if (!pending.collector || pending.cancelled || pending.tick <= tick) {
-                    continue;
-                }
-                const DAddr first = (std::max)(begin, pending.cpu_addr);
-                const DAddr last = (std::min)(end, pending.cpu_addr + pending.collector_cursor);
-                if (first < last) {
+            collector_ranges.ForEachLanded(begin, end, [&](DAddr first, DAddr last, u64 written, u64) {
+                if (written > tick) {
                     keep.emplace_back(first, last);
                 }
-            }
+            });
         });
     }
     if (overlap_writeback_ranges.empty()) {
@@ -1551,7 +1534,7 @@ void TextureCache<P>::KeepNewerLanded(const ImageBase& image, u64 tick, KeepRang
         }
         return std::ranges::any_of(
             async_overlap_downloads, [&](const AsyncOverlapDownload& download) {
-                return !download.cancelled && download.tick == range.tick &&
+                return !download.collector && !download.cancelled && download.tick == range.tick &&
                        download.cpu_addr == range.begin &&
                        download.cpu_addr + download.size == range.end;
             });
@@ -3068,7 +3051,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
     boost::container::small_vector<TickedRange, 8> landed;
     if (WritebackPendingOver(cpu_addr, size)) {
         for (const AsyncOverlapDownload& download : async_overlap_downloads) {
-            if (!download.cancelled) {
+            if (!download.cancelled && !download.collector) {
                 WritebackRanges::AppendLanded(landed, download.cpu_addr, download.size,
                                               download.tick, download.keep, download.keep_ticks);
             }

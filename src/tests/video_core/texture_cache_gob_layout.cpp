@@ -156,7 +156,11 @@ struct TestImage : VideoCommon::ImageBase {
                         std::span<const VideoCommon::BufferImageCopy> copies) {
         ++runtime->image_downloads;
         auto dest = map.mapped_span.subspan(map.offset);
-        if (dest.size() >= gpu_bytes.size()) {
+        const bool cropped = copies.size() == 1 && copies.front().image_subresource.base_level == 0 &&
+                             (copies.front().image_offset.x != 0 || copies.front().image_offset.y != 0 ||
+                              copies.front().image_extent.width != info.size.width ||
+                              copies.front().image_extent.height != info.size.height);
+        if (!cropped && dest.size() >= gpu_bytes.size()) {
             std::ranges::copy(gpu_bytes, dest.begin());
             return;
         }
@@ -171,6 +175,8 @@ struct TestImage : VideoCommon::ImageBase {
         REQUIRE((copy.buffer_row_length == 0 || copy.buffer_row_length == copy.image_extent.width));
         REQUIRE(copy.image_offset.x >= 0);
         REQUIRE(copy.image_offset.y >= 0);
+        REQUIRE(static_cast<u64>(copy.image_offset.x) + copy.image_extent.width <= info.size.width);
+        REQUIRE(static_cast<u64>(copy.image_offset.y) + copy.image_extent.height <= info.size.height);
         REQUIRE(copy.buffer_offset + size_t{pitch} * copy.image_extent.height <= dest.size());
         for (u32 row = 0; row < copy.image_extent.height; ++row) {
             const size_t offset = (static_cast<size_t>(copy.image_offset.y + row) * info.size.width +
@@ -887,7 +893,7 @@ TEST_CASE("Collector allocation failure leaves the live image and history intact
     const auto pages = Access::WritebackPageCounts(cache);
     const auto history = Access::History(cache);
     const auto watched = f.device.IsRangeCached(cpu, size);
-    // Fail after reserving all history nodes, but before publishing the collector entry.
+    // Fail after preparing the chunk boundaries, but before publishing the collector entry.
     TestImage::fail_holder_allocation = true;
     SCOPE_EXIT { TestImage::fail_holder_allocation = false; };
     REQUIRE_THROWS_AS(Access::CollectDownload(cache, id), std::bad_alloc);
@@ -1138,6 +1144,93 @@ TEST_CASE("A forced collector drain preserves write ticks across gaps between gu
     for (u32 i = 0; i < 32; ++i) {
         CHECK(f.bytes[gap + color_size + i * 0x10000] == 0xE7);
     }
+}
+
+TEST_CASE("An older committed flush writes just the holes left through a GPU alias",
+          "[video_core][texture_cache][collector_alias]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr u32 first = 2U << 20;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    constexpr GPUVAddr alias = 0x8000000;
+    Fixture f{size + 0x10000};
+    f.memory->Map(alias, cpu, size, Tegra::PTEKind::PITCH, true);
+    auto& cache = *f.cache;
+    auto color = MakeInfo();
+    color.size = {4096, 2048, 1};
+    color.block = {0, 5, 0};
+    color.native_tiling = true;
+    const auto older = Access::Insert(cache, color, alias, cpu);
+    Access::WriteGpu(cache, older, std::vector<u8>(size, 0x28));
+    Access::QueueDownload(cache, older);
+    cache.CommitAsyncFlushes();
+
+    auto depth = color;
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    const auto newer = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, newer, std::vector<u8>(size, 0xC3));
+    REQUIRE(Access::CollectDownload(cache, newer));
+    Access::Delete(cache, newer);
+    Access::PollWritebacks(cache);
+    f.runtime.completed_tick = f.runtime.current_tick++;
+    Access::PollWritebacks(cache);
+    REQUIRE(f.bytes[first - 1] == 0xC3);
+    REQUIRE(f.bytes[first] == 0);
+
+    u32 hole = first;
+    u32 end = size;
+    SECTION("The remainder is unmapped before retirement") {}
+    SECTION("An unmapped page lies inside a chunk that still lands") {
+        hole += 0x10000;
+        end = hole + 0x10000;
+    }
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu + hole, end - hole);
+    f.memory->Unmap(gpu + hole, end - hole);
+    f.runtime.allow_wait = true;
+    Access::FinishWritebacks(cache);
+    REQUIRE(Access::CollectorState(cache) == std::tuple{size_t{0}, u64{0}, size_t{0}});
+    REQUIRE(f.bytes[hole] == 0);
+    cache.PopAsyncFlushes();
+    CHECK(std::all_of(f.bytes, f.bytes + hole, [](u8 byte) { return byte == 0xC3; }));
+    CHECK(std::all_of(f.bytes + hole, f.bytes + end, [](u8 byte) { return byte == 0x28; }));
+    CHECK(std::all_of(f.bytes + end, f.bytes + size, [](u8 byte) { return byte == 0xC3; }));
+}
+
+TEST_CASE("A pending collector unmap leaves the dirty alias available to a guest read",
+          "[video_core][texture_cache][collector_alias]") {
+    using namespace VideoCommon;
+    constexpr u32 size = 32U << 20;
+    constexpr u32 hole = size / 2;
+    constexpr DAddr cpu = 0x10000;
+    constexpr GPUVAddr gpu = 0x100000;
+    constexpr GPUVAddr alias = 0x8000000;
+    Fixture f{size + 0x10000};
+    auto& cache = *f.cache;
+    auto depth = MakeInfo();
+    depth.format = PixelFormat::D16_UNORM;
+    depth.size = {4096, 4096, 1};
+    depth.block = {0, 5, 0};
+    depth.native_tiling = true;
+    const auto source = Access::Insert(cache, depth, gpu, cpu);
+    Access::WriteGpu(cache, source, std::vector<u8>(size, 0x26));
+    REQUIRE(Access::CollectDownload(cache, source));
+    Access::Delete(cache, source);
+
+    f.memory->Map(alias, cpu + hole, 0x10000, Tegra::PTEKind::PITCH, true);
+    const auto color = MakeInfo();
+    const auto id = Access::Insert(cache, color, alias, cpu + hole);
+    Access::WriteGpu(cache, id, std::vector<u8>(CalculateUnswizzledSizeBytes(color), 0x9A));
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu + hole, 0x10000);
+    f.memory->Unmap(gpu + hole, 0x10000);
+    f.runtime.allow_wait = true;
+    cache.DownloadMemory(cpu + hole, 1);
+
+    CHECK(std::all_of(f.bytes + hole, f.bytes + hole + CalculateGuestSizeInBytes(color),
+                      [](u8 byte) { return byte == 0x9A; }));
+    CHECK(f.bytes[hole - 1] == 0x26);
+    CHECK(f.bytes[hole + 0x10000] == 0x26);
 }
 
 TEST_CASE("Partial unmaps covering the rest of a collector stop further copies",

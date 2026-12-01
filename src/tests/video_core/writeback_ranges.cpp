@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/texture_cache/collector_writeback_ranges.h"
 #include "video_core/texture_cache/writeback_ranges.h"
 
 using VideoCommon::WritebackRanges::AppendLanded;
@@ -281,4 +283,76 @@ TEST_CASE("A page's write-back records drop the oldest past the hard limit",
     CapPageRecords(records, page, page + 0x1000);
     CHECK(records.size() == MaxPageRecords);
     CHECK_FALSE(HasRecord(records, page, page + 0x40, 1));
+}
+
+TEST_CASE("Collector history keeps exact ticks and leaves unmaps without data",
+          "[video_core][texture_cache][writeback]") {
+    VideoCommon::CollectorWritebackRanges history;
+    constexpr DAddr half = 128;
+    constexpr DAddr end = 2 * half;
+    history.Prepare(0, half);
+    history.Prepare(half, end);
+    std::array<u64, end> ticks{};
+    std::array<bool, end> kept{};
+    u32 random = 17;
+    const auto next = [&] {
+        random = 1664525 * random + 1013904223;
+        return random >> 8;
+    };
+    for (unsigned i = 0; i < 128; ++i) {
+        const DAddr first = next() % end;
+        const DAddr last = (std::min)(end, first + 1 + next() % 6);
+        if (i % 3 == 0) {
+            history.Keep(first, last);
+            std::fill(kept.begin() + first, kept.begin() + last, true);
+        } else {
+            const u64 tick = 2 + next() % 12;
+            const bool newer = tick > 5;
+            history.NoteWrite(first, last, tick, 0, newer);
+            for (DAddr addr = first; addr < last; ++addr) {
+                ticks[addr] = (std::max)(ticks[addr], tick);
+                kept[addr] |= newer;
+            }
+        }
+    }
+    const auto check = [&] {
+        std::array<u64, end> result{};
+        history.ForEachLanded(0, end, [&](DAddr first, DAddr last, u64 tick, u64) {
+            std::fill(result.begin() + first, result.begin() + last, tick);
+        });
+        CHECK(result == ticks);
+    };
+    check();
+    for (const DAddr begin : {DAddr{0}, half}) {
+        history.ForEachWritable(begin, begin + half, [&](DAddr first, DAddr last) {
+            history.Land(first, last, 5, half);
+        });
+        for (DAddr addr = begin; addr < begin + half; ++addr) {
+            if (!kept[addr]) {
+                ticks[addr] = (std::max)(ticks[addr], u64{5});
+            }
+        }
+        history.Finish(begin, begin + half, false, begin == 0);
+        check();
+    }
+    history.Supersede(0, end, 100);
+    CHECK(history.Empty());
+}
+
+TEST_CASE("Merging fragmented writeback ranges reuses existing storage",
+          "[video_core][texture_cache][writeback]") {
+    boost::container::small_vector<Range, 4> keep;
+    for (DAddr i = 33; i > 0; --i) {
+        keep.emplace_back(4 * i, 4 * i + 1);
+    }
+    keep.emplace_back(4, 7);
+    keep.emplace_back(7, 8);
+    const auto* storage = keep.data();
+    MergeRanges(keep);
+    CHECK(keep.data() == storage);
+    REQUIRE(keep.size() == 32);
+    CHECK(keep.front() == Range{4, 9});
+    for (size_t i = 1; i < keep.size(); ++i) {
+        CHECK(keep[i] == Range{4 * (i + 2), 4 * (i + 2) + 1});
+    }
 }
