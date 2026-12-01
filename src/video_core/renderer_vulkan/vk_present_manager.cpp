@@ -581,13 +581,13 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
         }
     };
 #endif
-    bool requires_recreation = false;
-
-    for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
-        const auto began = std::chrono::steady_clock::now();
-        try {
+    auto began = std::chrono::steady_clock::now();
+    const PresentEnd end = RunPresentAttempts<vk::Exception>(
+        MAX_PRESENT_ATTEMPTS, swapchain.TakeSurfaceLost(),
+        [&](bool recreate, bool& submitted) {
+            began = std::chrono::steady_clock::now();
             // Recreate surface and swapchain if needed.
-            if (requires_recreation) {
+            if (recreate) {
 #ifdef __ANDROID__
                 surface = CreateSurface(instance, render_window.GetWindowInfo());
 #endif
@@ -597,23 +597,26 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
             }
 
             // Draw to swapchain.
-            return CopyToSwapchainImpl(frame);
-        } catch (const vk::Exception& except) {
-            const VkResult result = except.GetResult();
-            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
-                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
-                throw;
-            }
-
-            swapchain.ReportRecovery(result, "present", std::chrono::steady_clock::now() - began);
-            requires_recreation = true;
-        }
+            CopyToSwapchainImpl(frame, submitted);
+        },
+        [](const vk::Exception& except) { return RecoverableAtPresent(except.GetResult()); },
+        [&](const vk::Exception& except) {
+            swapchain.ReportRecovery(except.GetResult(), "present",
+                                     std::chrono::steady_clock::now() - began);
+        });
+    switch (end) {
+    case PresentEnd::Done:
+        break;
+    case PresentEnd::Retired:
+        swapchain.MarkSurfaceLost();
+        break;
+    case PresentEnd::Discarded:
+        DiscardFrame(frame);
+        break;
     }
-
-    DiscardFrame(frame);
 }
 
-void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // The host's display starts the game's frames only while a session asks for it (a game whose
     // frame rate is unlocked), and not with frame generation, which spaces its own presents. The
     // swapchain is made with present ids the first time that happens, not before.
@@ -819,6 +822,7 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             break;
         }
     }
+    submitted = true;
 
     // Present
 #ifdef EGLANTINE_STREAMLINE

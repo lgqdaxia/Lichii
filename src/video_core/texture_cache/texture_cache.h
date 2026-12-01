@@ -4262,11 +4262,21 @@ bool TextureCache<P>::UploadsByLayer(const ImageBase& image) const noexcept {
     // Title 1's terrain arrays (8192x8192x68 ASTC, 1.45 GB each) get a few layers streamed in at a
     // time; re-decoding all of them for each took a 2 GiB staging buffer and stalled the GPU.
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
+        // A sparse-layer array keeps the layer path it has always taken: its layers are bound and
+        // uploaded one at a time as the guest maps them, and its guest range is the whole sparse
+        // pool, so gating it on that range being continuous would put its arrays back on the full
+        // upload the layer path exists to avoid.
         if (True(image.flags & ImageFlagBits::SparseLayers)) {
             return true;
         }
+        if (!LayersByOffset(image.flags)) {
+            return false;
+        }
         if (True(image.flags & ImageFlagBits::CompactLayers)) {
-            return False(image.flags & ImageFlagBits::NonContiguous);
+            return true;
+        }
+        if (UploadsAdmittedLayers(image.flags)) {
+            return true;
         }
         return True(image.flags & ImageFlagBits::AcceleratedUpload) &&
                image.info.type == ImageType::e2D && image.info.resources.layers > 1 &&
@@ -4919,12 +4929,27 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         runtime.InsertUploadMemoryBarrier();
     }
 
-    auto func = [out_size, copies, info = image.info,
-                 input = std::move(local_unswizzle_data_buffer),
-                 async_decode = decode_ptr]() mutable {
-        async_decode->decoded_data.resize_destructive(out_size);
-        std::span copies_span{copies.data(), copies.size()};
-        ConvertImage(input, info, async_decode->decoded_data, copies_span);
+    ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
+                        std::move(local_unswizzle_data_buffer));
+}
+
+template <class P>
+void TextureCache<P>::ScheduleAsyncDecode(
+    AsyncDecodeContext* decode, size_t out_size,
+    const boost::container::small_vector<BufferImageCopy, 16>& copies, const ImageInfo& info,
+    std::vector<u8> input) {
+    auto func = [out_size, copies = copies, info = info, input = std::move(input),
+                 async_decode = decode]() mutable {
+        try {
+            async_decode->decoded_data.resize_destructive(out_size);
+            std::span copies_span{copies.data(), copies.size()};
+            ConvertImage(input, info, async_decode->decoded_data, copies_span);
+        } catch (const std::bad_alloc&) {
+            std::scoped_lock lock{async_decode->mutex};
+            async_decode->failed = true;
+            async_decode->complete = true;
+            return;
+        }
 
         // TODO: Do we need this lock?
         std::unique_lock lock{async_decode->mutex};
@@ -4969,6 +4994,25 @@ void TextureCache<P>::TickAsyncDecode() {
             continue;
         }
         Image& image = slot_images[async_decode->image_id];
+        if (async_decode->failed) {
+            // A newer decode of this image finishes it; otherwise upload it again later.
+            const bool superseded = std::any_of(std::next(i), async_decodes.end(),
+                                                [&](const auto& other) {
+                                                    return other->image_id ==
+                                                               async_decode->image_id &&
+                                                           !other->cancelled;
+                                                });
+            if (!superseded) {
+                image.flags &= ~ImageFlagBits::IsDecoding;
+                image.flags |= ImageFlagBits::CpuModified;
+                if (True(image.flags & ImageFlagBits::Tracked)) {
+                    UntrackImage(image, async_decode->image_id);
+                }
+                NoteHostOutOfMemory("decode", image);
+            }
+            i = async_decodes.erase(i);
+            continue;
+        }
         if (async_decode->decoded_data.size() > MapSizeBytes(image)) {
             LOG_ERROR(HW_GPU, "Async decode of {} bytes for a {}-byte image at {:#x}, dropped",
                       async_decode->decoded_data.size(), MapSizeBytes(image), image.gpu_addr);

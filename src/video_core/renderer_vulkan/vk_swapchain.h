@@ -14,6 +14,7 @@
 #include <stop_token>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -139,6 +140,18 @@ public:
     /// Returns true when the swapchain is outdated.
     bool IsOutDated() const {
         return is_outdated;
+    }
+
+    /// A present after its frame's copy was submitted found the surface lost: the next frame
+    /// recreates the surface and the swapchain first.
+    void MarkSurfaceLost() {
+        surface_lost = true;
+        is_outdated = true;
+    }
+
+    /// Whether the next frame has to recreate the surface first; clears the request.
+    bool TakeSurfaceLost() {
+        return std::exchange(surface_lost, false);
     }
 
     /// Returns true when the swapchain is suboptimal.
@@ -273,6 +286,7 @@ private:
 
     bool is_outdated{};
     bool is_suboptimal{};
+    bool surface_lost{};
 
     PresentRecovery recovery;
 

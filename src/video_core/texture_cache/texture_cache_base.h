@@ -126,6 +126,7 @@ struct AsyncDecodeContext {
     boost::container::small_vector<BufferImageCopy, 16> copies;
     std::mutex mutex;
     std::atomic_bool complete;
+    bool failed{}; ///< No host memory for the result: nothing to upload.
     bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
 };
 
@@ -736,6 +737,9 @@ private:
     u64 ImageAllocationBytes(const Image& image) const;
 
     void QueueAsyncDecode(Image& image, ImageId image_id);
+    void ScheduleAsyncDecode(AsyncDecodeContext* decode, size_t out_size,
+                             const boost::container::small_vector<BufferImageCopy, 16>& copies,
+                             const ImageInfo& info, std::vector<u8> input);
     void TickAsyncDecode();
 
     void QueueAsyncUnswizzle(Image& image, ImageId image_id);

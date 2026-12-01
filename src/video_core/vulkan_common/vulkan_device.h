@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <source_location>
 #include <span>
 #include <string>
 #include "common/container/unordered_map.h"
@@ -269,7 +270,7 @@ public:
     /// Logs a device loss and what the driver knows about it, then ends the process. Nothing can
     /// run on a lost device, and the vk::Exception a caller would throw ends it anyway, as an
     /// unhandled exception on whichever thread saw the loss (#1934).
-    [[noreturn]] void ReportLoss() const;
+    [[noreturn]] void ReportLoss(std::source_location location = std::source_location::current()) const;
 
     /// Ends the process when submitted GPU work stopped making progress without the driver
     /// reporting a loss (EDEN_NX2_GPU_WATCHDOG). Makes no Vulkan calls.
@@ -1192,6 +1193,11 @@ FN_MAX_LIMIT_LIST
         return main_heap_size;
     }
 
+    /// The largest single allocation the device accepts, 0 when it does not report one.
+    u64 GetMaxMemoryAllocationSize() const {
+        return properties.maintenance3.maxMemoryAllocationSize;
+    }
+
     bool CanReportMemoryUsage() const {
         return extensions.memory_budget;
     }
@@ -1486,6 +1492,7 @@ private:
         VkPhysicalDeviceTexelBufferAlignmentProperties texel_buffer_alignment{};
         VkPhysicalDeviceTransformFeedbackPropertiesEXT transform_feedback{};
         VkPhysicalDeviceMaintenance5PropertiesKHR maintenance5{};
+        VkPhysicalDeviceMaintenance3Properties maintenance3{};
         VkPhysicalDevicePipelineBinaryPropertiesKHR pipeline_binary{};
         VkPhysicalDeviceDepthStencilResolveProperties depth_stencil_resolve{};
         VkPhysicalDeviceCustomBorderColorPropertiesEXT custom_border_color{};

@@ -7,6 +7,8 @@ add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
     video_core/vulkan_overlay_filter.cpp
+    video_core/vulkan_pipeline_cache_save_oom.cpp
+    video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
@@ -18,6 +20,7 @@ add_executable(tests
     video_core/vic_geometry.cpp
     video_core/frame_dump_schedule.cpp
     video_core/frame_dump_decode.cpp
+    video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
@@ -31,6 +34,7 @@ add_executable(tests
     video_core/semaphore_waiters.cpp
     video_core/hdr_output.cpp
     video_core/host_vsync.cpp
+    video_core/wait_stall.cpp
     video_core/present_recovery.cpp
     core/mii_model.cpp
     core/address_space.cpp
@@ -217,6 +221,7 @@ add_executable(tests
     video_core/shader_cache_v2_driver.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vk_staging_buffer_entries.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -275,6 +280,7 @@ add_executable(tests
     common/sparse_large_vector.cpp
     common/unique_function.cpp
     common/zstd_compression.cpp
+    core/cert_store.cpp
     core/core_timing.cpp
     core/host_wait_margin.cpp
     core/local_redirect.cpp
@@ -283,6 +289,7 @@ add_executable(tests
     core/filesystem_full_disk.cpp
     core/filesystem_rename.cpp
     core/thread_startup_policy.cpp
+    core/nup_convert.cpp
     core/nup_writer.cpp
     core/nup_metadata.cpp
     core/nup_read_bench.cpp
@@ -346,6 +353,7 @@ add_executable(tests
     video_core/indirect_reset.cpp
     video_core/stale_pages.cpp
     input_common/calibration_configuration_job.cpp
+    input_common/udp_release.cpp
 )
 
 create_target_directory_groups(tests)
@@ -371,6 +379,22 @@ target_link_libraries(ncz_tests PRIVATE common OpenSSL::Crypto zstd::zstd
     ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 add_test(NAME ncz_tests COMMAND ncz_tests)
 
+add_executable(syncpoint_publication_tests
+    video_core/syncpoint_publication.cpp
+    ../video_core/host1x/syncpoint_manager.cpp)
+target_link_libraries(syncpoint_publication_tests PRIVATE common Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME syncpoint_publication_tests COMMAND syncpoint_publication_tests)
+
+add_executable(texture_conversion_oom_tests
+    video_core/texture_conversion_oom.cpp
+    ../video_core/textures/astc.cpp
+    ../video_core/textures/bcn.cpp
+    ../video_core/textures/workers.cpp)
+target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
+
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
         core/jit_vector_round_int16.cpp core/window_trace.cpp)
@@ -379,6 +403,7 @@ endif()
 
 target_compile_definitions(tests PRIVATE
     LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures"
+    LICHII_NEXTENDO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/common/nextendo_fixtures"
     LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
 
 add_test(NAME tests COMMAND tests)
@@ -540,6 +565,7 @@ if (NOT ANDROID)
     add_executable(config_tests
         common/first_run_config.cpp
         common/recommended_settings.cpp
+        common/resolution_scaling.cpp
         ../frontend_common/profile_import.cpp
         ../frontend_common/config.cpp
         ../frontend_common/recommended_settings.cpp)

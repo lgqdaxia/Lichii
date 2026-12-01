@@ -294,10 +294,12 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
 
 [[nodiscard]] bool CanCompactLayers(const Device& device, const ImageInfo& info, GPUVAddr gpu_addr) {
     const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);
+    const bool compactable =
+        (info.format == PixelFormat::BC6H_UFLOAT || info.format == PixelFormat::BC6H_SFLOAT)
+            ? device.IsOptimalBcnSupported()
+            : IsPixelFormatASTC(info.format) && device.IsOptimalAstcSupported();
     return info.type == ImageType::e2D && info.size.depth == 1 && info.num_samples == 1 &&
-           info.resources.layers > 1 && HostMipCount(info) > 1 &&
-           (info.format == PixelFormat::BC6H_UFLOAT || info.format == PixelFormat::BC6H_SFLOAT) &&
-           device.IsOptimalBcnSupported() &&
+           info.resources.layers > 1 && HostMipCount(info) > 1 && compactable &&
            bytes > MaxBackedImageBytes && Tegra::Nx2InSparseRegion(gpu_addr, bytes);
 }
 
@@ -3367,8 +3369,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     }
     if (OutOfMemory() && CanCompactLayers(device, info, gpu_addr_)) {
         const u32 host_levels = HostMipCount(info);
-        const u32 first_level = CompactBc6hFirstMip(info.size.width, info.size.height, host_levels,
-                                                   info.resources.layers);
+        const u32 first_level =
+            CompactFirstMip(info.size.width, info.size.height, host_levels, info.resources.layers,
+                            VideoCore::Surface::DefaultBlockWidth(info.format),
+                            VideoCore::Surface::DefaultBlockHeight(info.format));
         for (u32 level = first_level; level < host_levels; ++level) {
             ImageInfo compact = host;
             compact.size.width = (std::max)(info.size.width >> level, 1U);
@@ -3379,9 +3383,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
                 host_level_offset = level;
                 flags |= ImageFlagBits::CompactLayers;
                 LOG_WARNING(Render_Vulkan,
-                            "BC6H array at {:#x}: keeping mips {}+ ({}x{}, {} layers) in backed memory",
-                            gpu_addr_, level, compact.size.width, compact.size.height,
-                            compact.resources.layers);
+                            "{} array at {:#x}: keeping mips {}+ ({}x{}, {} layers) in backed "
+                            "memory",
+                            IsPixelFormatASTC(info.format) ? "ASTC" : "BC6H", gpu_addr_, level,
+                            compact.size.width, compact.size.height, compact.resources.layers);
                 break;
             }
         }
@@ -3391,6 +3396,14 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     }
     if (host_level_offset != 0) {
         flags |= VideoCommon::ImageFlagBits::TrimmedLevels;
+    }
+    if (host_level_offset == 0 && info.type == ImageType::e2D && info.resources.layers > 1 &&
+        u64{info.size.width} * info.size.height * info.size.depth * info.resources.layers >
+            MaxBackedImageTexels) {
+        // Backed densely only because the allocator admitted it (nothing sparse could hold it, and
+        // a discrete card would have rejected it): stream its layers instead of re-uploading all of
+        // it whenever the guest writes one.
+        flags |= VideoCommon::ImageFlagBits::StreamedLayers;
     }
     if (IsHugeAstcArray(runtime->device, info)) {
         flags |= VideoCommon::ImageFlagBits::AcceleratedUpload;

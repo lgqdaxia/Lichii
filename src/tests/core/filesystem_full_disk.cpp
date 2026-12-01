@@ -23,8 +23,8 @@ struct Disk {
 
 class DiskFile final : public FileSys::VectorVfsFile {
 public:
-    DiskFile(std::shared_ptr<Disk> disk_, std::string name)
-        : VectorVfsFile({}, std::move(name)), disk{std::move(disk_)} {}
+    DiskFile(std::shared_ptr<Disk> disk_, std::string name_)
+        : VectorVfsFile({}, std::move(name_)), disk{std::move(disk_)} {}
 
     bool Resize(std::size_t new_size) override {
         const auto old_size = GetSize();
@@ -35,14 +35,14 @@ public:
         return VectorVfsFile::Resize(new_size);
     }
 
-    std::size_t Write(const u8* data, std::size_t length, std::size_t offset) override {
+    std::size_t Write(const u8* data_, std::size_t length, std::size_t offset) override {
         if (disk->writes_fail) {
             return 0;
         }
         if (offset + length > GetSize() && !Resize(offset + length)) {
             return 0;
         }
-        return VectorVfsFile::Write(data, length, offset);
+        return VectorVfsFile::Write(data_, length, offset);
     }
 
 private:
@@ -51,8 +51,8 @@ private:
 
 class DiskDirectory final : public FileSys::VectorVfsDirectory {
 public:
-    DiskDirectory(std::shared_ptr<Disk> disk_, std::string name)
-        : VectorVfsDirectory({}, {}, std::move(name)), disk{std::move(disk_)} {}
+    DiskDirectory(std::shared_ptr<Disk> disk_, std::string name_)
+        : VectorVfsDirectory({}, {}, std::move(name_)), disk{std::move(disk_)} {}
 
     FileSys::VirtualFile CreateFile(std::string_view file_name) override {
         auto file = std::make_shared<DiskFile>(disk, std::string{file_name});

@@ -391,23 +391,26 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
-    switch (const VkResult result = present_queue.Present(present_info)) {
-    case VK_SUCCESS:
+    const VkResult result = present_queue.Present(present_info);
+    switch (ClassifyPresent(result)) {
+    case PresentResult::Shown:
+        if (result == VK_SUBOPTIMAL_KHR) {
+            LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
+        }
         accepted = true;
         break;
-    case VK_SUBOPTIMAL_KHR:
-        LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
-        accepted = true;
-        break;
-    case VK_ERROR_OUT_OF_DATE_KHR:
+    case PresentResult::OutOfDate:
         is_outdated = true;
         ReportRecovery(result, "vkQueuePresentKHR", std::chrono::steady_clock::now() - began);
         break;
-    case VK_ERROR_SURFACE_LOST_KHR:
+    case PresentResult::SurfaceLost:
+        // The frame's copy is already submitted, so it is not presented again: the next frame
+        // recreates the surface and the swapchain.
+        is_outdated = true;
+        surface_lost = true;
         ReportRecovery(result, "vkQueuePresentKHR", std::chrono::steady_clock::now() - began);
-        vk::Check(result);
         break;
-    default:
+    case PresentResult::Failed:
         LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
         break;
     }
