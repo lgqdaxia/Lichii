@@ -1,0 +1,142 @@
+name: Check Windows settings import
+
+on:
+  push:
+    branches: [repair/windows-settings-check]
+    paths:
+      - .github/workflows/repair-script-check.yml
+      - tools/repair/Install-OldSettings.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  powershell-51:
+    if: github.repository == 'lgqdaxia/Lichii' && github.ref == 'refs/heads/repair/windows-settings-check'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            tools/repair/Install-OldSettings.ps1
+            .github/workflows/repair-script-check.yml
+      - name: Parse and exercise the installer with synthetic files
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'tools\repair\Install-OldSettings.ps1'
+          $tokens = $null; $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Windows PowerShell 5.1 is required.' }
+          $scriptBytes = [IO.File]::ReadAllBytes($installer)
+          if ($scriptBytes.Length -lt 3 -or $scriptBytes[0] -ne 239 -or $scriptBytes[1] -ne 187 -or $scriptBytes[2] -ne 191) { throw 'Installer must retain its UTF-8 BOM.' }
+          $testRoot = Join-Path $env:RUNNER_TEMP ('lichii-settings-check-' + [Guid]::NewGuid().ToString('N'))
+          $sourceUser = Join-Path $testRoot 'source-user'
+          $sharedUser = Join-Path $testRoot 'shared-user'
+          $utf8 = New-Object Text.UTF8Encoding($true)
+          $sharedParts = @('nand', 'sdmc', 'keys', 'load')
+          $runtimeParts = @('streamline', 'fidelityfx', 'lossless', 'flyhigh')
+          function Write-Fixture([string]$Path, [string]$Text) {
+              [IO.Directory]::CreateDirectory((Split-Path -Parent $Path)) | Out-Null
+              [IO.File]::WriteAllText($Path, $Text, $utf8)
+          }
+          function Get-Hashes([string]$Path) {
+              $hashes = @{}
+              foreach ($file in Get-ChildItem -LiteralPath $Path -File -Recurse) { $hashes[$file.FullName] = (Get-FileHash -LiteralPath $file.FullName).Hash }
+              return $hashes
+          }
+          function Assert-Hashes([hashtable]$Expected) {
+              foreach ($path in $Expected.Keys) {
+                  if ((Get-FileHash -LiteralPath $path).Hash -ne $Expected[$path]) { throw ('File changed unexpectedly: ' + $path) }
+              }
+          }
+          function New-FakePackage([string]$Name) {
+              $package = Join-Path $testRoot $Name
+              [IO.Directory]::CreateDirectory($package) | Out-Null
+              Copy-Item -LiteralPath $installer -Destination (Join-Path $package 'Install-OldSettings.ps1')
+              [IO.File]::WriteAllBytes((Join-Path $package 'lichii.exe'), [byte[]]@())
+              return $package
+          }
+          function Invoke-Import([string]$Package, [int]$ExpectedExit) {
+              $hostExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+              & $hostExe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Package 'Install-OldSettings.ps1') -SourceUser $sourceUser -SharedUser $sharedUser
+              if ($LASTEXITCODE -ne $ExpectedExit) { throw ('Unexpected installer exit code: ' + $LASTEXITCODE + ', expected ' + $ExpectedExit) }
+          }
+          foreach ($part in $sharedParts) { Write-Fixture (Join-Path $sharedUser ($part + '\preserve.txt')) ('synthetic shared ' + $part) }
+          foreach ($part in $runtimeParts) { Write-Fixture (Join-Path $sourceUser ($part + '\fake-runtime.dll')) ('inert synthetic bytes for ' + $part) }
+          $sharedSlash = $sharedUser.Replace('\', '/')
+          $configText = @"
+          [Data%20Storage]
+          nand_directory=$sharedSlash/nand
+          sdmc_directory=$sharedSlash/sdmc
+          load_directory=$sharedSlash/load
+          save_directory=
+          [Renderer]
+          render_thread=false
+          render_thread\default=true
+          nvidia_dlss=true
+          [UI]
+          enable_gamemode=false
+          enable_gamemode\default=true
+          Paths\language=ja_JP
+          Paths\language\default=true
+          untouched_option=synthetic-sentinel
+          "@
+          $gameText = "[Renderer]`r`nrender_thread\use_global=true`r`nnvidia_dlss\use_global=false`r`nnvidia_dlss=false`r`n"
+          Write-Fixture (Join-Path $sourceUser 'config\qt-config.ini') $configText
+          Write-Fixture (Join-Path $sourceUser 'config\custom\0000000000000001.ini') $gameText
+          Write-Fixture (Join-Path $sourceUser 'config\input\FakePad.ini') "[Controls]`r`nsynthetic_mapping=preserve`r`n"
+          $sourceHashes = Get-Hashes $sourceUser
+          $sharedHashes = Get-Hashes $sharedUser
+          $package = New-FakePackage 'new-package'
+          Invoke-Import $package 0
+          Assert-Hashes $sourceHashes
+          Assert-Hashes $sharedHashes
+          $targetUser = Join-Path $package 'user'
+          $actualConfig = [IO.File]::ReadAllText((Join-Path $targetUser 'config\qt-config.ini'))
+          foreach ($line in @('render_thread=false', 'render_thread\default=false', 'render_thread_default_migrated=true',
+                              'enable_gamemode=false', 'enable_gamemode\default=false', 'Paths\language\default=false',
+                              'Paths\language=ja_JP', 'untouched_option=synthetic-sentinel', 'nvidia_dlss=true')) {
+              if ([regex]::Matches($actualConfig, '(?m)^' + [regex]::Escape($line) + '\r?$').Count -ne 1) { throw ('Incorrect imported setting: ' + $line) }
+          }
+          foreach ($relative in @('config\custom\0000000000000001.ini', 'config\input\FakePad.ini')) {
+              if ((Get-FileHash -LiteralPath (Join-Path $targetUser $relative)).Hash -ne $sourceHashes[(Join-Path $sourceUser $relative)]) { throw ('Nested configuration changed: ' + $relative) }
+          }
+          foreach ($part in $sharedParts) {
+              $link = Get-Item -LiteralPath (Join-Path $targetUser $part) -Force
+              $targets = @($link.Target)
+              if ($link.LinkType -ne 'Junction' -or $targets.Count -ne 1 -or [IO.Path]::GetFullPath([string]$targets[0]) -ne (Join-Path $sharedUser $part)) { throw ('Incorrect junction: ' + $part) }
+          }
+          foreach ($part in $runtimeParts) {
+              $relative = $part + '\fake-runtime.dll'
+              if ((Get-FileHash -LiteralPath (Join-Path $targetUser $relative)).Hash -ne $sourceHashes[(Join-Path $sourceUser $relative)]) { throw ('Runtime asset was not copied correctly: ' + $part) }
+          }
+          $reportPath = Join-Path $targetUser 'settings-import.complete.json'
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if (-not $report.completed -or $report.file_count -ne 7 -or @($report.normalized_keys).Count -ne 6 -or @($report.runtime_asset_copies).Count -ne 4) { throw 'Incomplete migration report.' }
+          $installedHashes = @{}
+          foreach ($file in $report.files) { $path = Join-Path $targetUser $file.relative_path; $installedHashes[$path] = (Get-FileHash -LiteralPath $path).Hash }
+          $installedHashes[$reportPath] = (Get-FileHash -LiteralPath $reportPath).Hash
+          Invoke-Import $package 1
+          Assert-Hashes $installedHashes
+          Assert-Hashes $sourceHashes
+          Assert-Hashes $sharedHashes
+          $outside = Join-Path $testRoot 'outside-source'
+          Write-Fixture (Join-Path $outside 'do-not-copy.txt') 'synthetic link target must remain untouched'
+          $outsideHashes = Get-Hashes $outside
+          New-Item -ItemType Junction -Path (Join-Path $sourceUser 'artwork') -Target $outside | Out-Null
+          $blockedPackage = New-FakePackage 'linked-source-rejection'
+          Invoke-Import $blockedPackage 1
+          if (Test-Path -LiteralPath (Join-Path $blockedPackage 'user')) { throw 'Linked source was not rejected before destination writes.' }
+          Assert-Hashes $outsideHashes
+          Assert-Hashes $sourceHashes
+          Assert-Hashes $sharedHashes
+          Write-Host 'PASS: PS 5.1 parse, full synthetic import, source preservation, settings, junctions, runtime copies, repeat refusal and source-link refusal.'
+          Write-Host 'No EXE was run. No diagnostic originals, credentials, commercial DLLs or user data were used.'
+          exit 0
