@@ -1,0 +1,295 @@
+name: Repair Windows native 3c46311
+
+on:
+  push:
+    branches:
+      - repair/windows-native-3c46311
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repair-windows-native-3c46311
+  cancel-in-progress: false
+
+env:
+  LICHII_BASE_COMMIT: 3c46311fd0883f4c9fd0312e1694a3772e9162f8
+  CPM_SOURCE_CACHE: ${{ github.workspace }}/.cache/cpm
+
+jobs:
+  windows-native:
+    if: github.repository == 'lgqdaxia/Lichii' && github.ref == 'refs/heads/repair/windows-native-3c46311'
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the repair commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Check the source scope
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$LICHII_BASE_COMMIT"
+          git diff --name-only "$LICHII_BASE_COMMIT" HEAD > changed-files.txt
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/repair-windows.yml|src/qt_common/config/uisettings.h) ;;
+              *) echo "::error::Unexpected change relative to 3c46311: $path"; exit 1 ;;
+            esac
+          done < changed-files.txt
+          git diff --stat "$LICHII_BASE_COMMIT" HEAD
+
+      - name: Set up the MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+
+      - name: Install the upstream pinned LLVM toolchain
+        shell: pwsh
+        run: ./tools/windows/install-llvm.ps1
+
+      - name: Install the matching Qt distribution
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtcharts qtimageformats
+          cache: true
+
+      # The upstream installer uses Get-WmiObject, available in Windows PowerShell.
+      - name: Install the upstream Vulkan SDK
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./tools/windows/install-vulkan-sdk.ps1
+          $sdk = 'C:/VulkanSDK/1.4.341.1'
+          if (-not (Test-Path "$sdk/Bin/glslangValidator.exe" -PathType Leaf)) {
+              throw 'The upstream Vulkan SDK did not install its shader compiler.'
+          }
+          "VULKAN_SDK=$sdk" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$sdk/Bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Configure the native Release build and existing tests
+        run: |
+          set -euo pipefail
+          cmake --version
+          ninja --version
+          "$LLVM_ROOT/bin/clang-cl.exe" --version
+          glslangValidator --version
+          flags="-DWIN32 -D_WINDOWS -DNOMINMAX -flto=thin"
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DLICHII_TESTS=ON \
+            -DENABLE_QT=ON \
+            -DENABLE_QT_TRANSLATION=ON \
+            -DLICHII_CMD=ON \
+            -DLICHII_ROOM=OFF \
+            -DLICHII_ROOM_STANDALONE=OFF \
+            -DLICHII_USE_BUNDLED_QT=OFF \
+            -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DLICHII_USE_BUNDLED_FFMPEG=ON \
+            -DENABLE_FLYHIGH=ON \
+            -DENABLE_NVIDIA_DLSS=ON \
+            -DENABLE_UPDATE_CHECKER=ON \
+            -DLICHII_USE_PENDING_RELEASE_NOTES=OFF \
+            -DLICHII_BUILD_TAG=repair-3c46311-native \
+            -DLICHII_BUILD_PLATFORM=windows-x86_64 \
+            -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_CCACHE=OFF \
+            "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" \
+            "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_LINKER=$LLVM_ROOT/bin/lld-link.exe" \
+            "-DCMAKE_AR=$LLVM_ROOT/bin/llvm-lib.exe" \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            "-DCMAKE_EXE_LINKER_FLAGS=/DEBUG:FULL /OPT:REF /OPT:ICF" \
+            "-DCMAKE_C_FLAGS=$flags" \
+            "-DCMAKE_CXX_FLAGS=-EHsc $flags"
+
+      - name: Build the programs and focused test executables
+        run: |
+          set -euo pipefail
+          cmake --build build/release --parallel 3 \
+            --target lichii lichii-cmd lichii-updater config_tests tests
+
+      - name: Deploy the complete matching Windows runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = (Resolve-Path 'build/release/bin').Path
+          windeployqt --release --no-translations --compiler-runtime --dir $bin --libdir $bin --plugindir "$bin/plugins" "$bin/lichii.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed.' }
+          $crt = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT'
+          if (-not (Test-Path $crt -PathType Container)) {
+              throw "The matching MSVC redistributable directory was not found: $crt"
+          }
+          Copy-Item "$crt/*.dll" -Destination $bin -Force
+          foreach ($file in @(
+              'lichii.exe', 'eden-cli.exe', 'lichii-updater.exe', 'lichii.pdb',
+              'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll',
+              'plugins/platforms/qwindows.dll', 'plugins/imageformats/qjpeg.dll',
+              'dxcompiler.dll', 'dxil.dll', 'flyhigh.dll',
+              'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE',
+              'nx2_switches.txt', 'qt.conf'
+          )) {
+              if (-not (Test-Path (Join-Path $bin $file) -PathType Leaf)) {
+                  throw "The native package is incomplete: $file"
+              }
+          }
+          if (Test-Path (Join-Path $bin 'user')) {
+              throw 'A generated user directory must not enter the program package.'
+          }
+          $forbidden = 'flyhighfg.bin', 'flyhighfg.json', 'graph.json', 'models.json',
+              'WEIGHTS_LICENSE.md', 'sl.interposer.dll', 'nvngx_dlss.dll'
+          $unexpected = Get-ChildItem $bin -File -Recurse | Where-Object {
+              $_.Name -in $forbidden -or $_.Name -like 'GFSDK_*' -or
+              $_.Name -like 'libgcc*' -or $_.Name -like 'libstdc++*' -or
+              $_.Name -like 'libwinpthread*'
+          }
+          if ($unexpected) { throw "Unexpected runtime or model files: $($unexpected.Name -join ', ')" }
+
+      # arm_cpu_guest_tests is an ARM Linux/macOS target at this revision.
+      - name: Run existing configuration and kernel memory tests
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/release --output-on-failure --no-tests=error \
+            -R '^config_tests$' --timeout 180 \
+            2>&1 | tee build/release/config-tests.log
+          build/release/bin/tests.exe \
+            '[host_memory_failure],HostMemory: Initialize and deinitialize,CoreTiming*,[jit_shared_cache_gate],[jit_codegen_options]' \
+            2>&1 | tee build/release/kernel-tests.log
+
+      - name: Verify native imports and program metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = (Resolve-Path 'build/release/bin').Path
+          $readobj = Join-Path $env:LLVM_ROOT 'bin/llvm-readobj.exe'
+          $report = [Collections.Generic.List[string]]::new()
+          foreach ($file in Get-ChildItem $bin -Recurse -File | Where-Object {
+              $_.Extension -in '.exe', '.dll' -and $_.Name -notin 'tests.exe', 'config_tests.exe'
+          }) {
+              $imports = & $readobj --coff-imports $file.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $($file.Name)." }
+              $report.Add("FILE: $($file.FullName.Substring($bin.Length + 1))")
+              $report.AddRange([string[]]$imports)
+              foreach ($line in $imports) {
+                  if ($line -notmatch '^\s+Name:\s+([^\s]+\.dll)\s*$') { continue }
+                  $name = $Matches[1]
+                  if ($name -match '^(libgcc|libstdc\+\+|libwinpthread|nxformat)\b') {
+                      throw "Unexpected import $name in $($file.Name)."
+                  }
+                  if ($name -match '^(api-ms-|ext-ms-)') { continue }
+                  if (-not (Test-Path (Join-Path $bin $name) -PathType Leaf) -and
+                      -not (Test-Path (Join-Path $file.DirectoryName $name) -PathType Leaf) -and
+                      -not (Test-Path (Join-Path $env:SystemRoot "System32/$name") -PathType Leaf)) {
+                      throw "Unresolved import $name in $($file.Name)."
+                  }
+              }
+          }
+          foreach ($name in 'lichii', 'eden-cli', 'lichii-updater') {
+              $resources = & $readobj --coff-resources "$bin/$name.exe"
+              if ($LASTEXITCODE -ne 0 -or -not ($resources -match 'Type: VERSIONINFO')) {
+                  throw "$name.exe has no readable version resource."
+              }
+          }
+          [IO.File]::WriteAllLines('build/release/imports.txt', $report)
+
+      - name: Package the program, provenance, and matching symbols
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = (Resolve-Path 'build/release/bin').Path
+          $package = Join-Path $env:GITHUB_WORKSPACE 'build/package'
+          $symbols = Join-Path $env:GITHUB_WORKSPACE 'build/symbols'
+          $artifacts = Join-Path $env:GITHUB_WORKSPACE 'artifacts'
+          New-Item -ItemType Directory -Force $package, $symbols, $artifacts | Out-Null
+          Copy-Item "$bin/*" -Destination $package -Recurse
+          Remove-Item "$package/tests.exe", "$package/config_tests.exe" -ErrorAction SilentlyContinue
+          foreach ($name in 'lichii', 'eden-cli', 'lichii-updater') {
+              if (Test-Path "$bin/$name.pdb" -PathType Leaf) {
+                  Copy-Item "$bin/$name.pdb" -Destination $symbols
+              }
+          }
+          Get-ChildItem $package -Filter '*.pdb' -Recurse -File | Remove-Item
+          foreach ($license in 'LICENSE', 'LICENSE.txt') {
+              if (Test-Path $license -PathType Leaf) { Copy-Item $license -Destination $package }
+          }
+          $info = [ordered]@{
+              base_commit = $env:LICHII_BASE_COMMIT
+              build_commit = $env:GITHUB_SHA
+              source_url = "https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+              workflow_url = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+              build_type = 'Release'
+              toolchain = 'clang-cl 22.1.8; MSVC ABI; ThinLTO; no PGO'
+              qt = '6.8.3 win64_msvc2022_64'
+              default_ui_language = 'zh_CN; existing language settings take precedence'
+              tests = 'config_tests; host_memory_failure; HostMemory initialization; CoreTiming; synthetic Dynarmic JIT tests'
+              game_validation = 'No commercial game was run on the CI runner.'
+              streamline = 'Upstream header-only integration; NVIDIA runtime files are supplied by the user through the application.'
+              created_utc = [DateTime]::UtcNow.ToString('o')
+              changed_files = @(Get-Content 'changed-files.txt')
+          }
+          $info | ConvertTo-Json -Depth 4 | Set-Content "$package/build-info.json" -Encoding utf8
+          @(
+              'Lichii 3c46311 - Windows x64 native toolchain rebuild'
+              'Extract to a new folder. Run lichii.exe.'
+              'This package contains programs and dependencies, not user settings, saves, keys, firmware, or games.'
+              'Fresh settings default to Simplified Chinese. Existing language choices are respected.'
+              'Release build with matching MSVC-ABI Qt and runtime libraries. No PGO or MinGW compatibility shim.'
+              'The CI tests passed; this does not establish that Pokopia reaches gameplay on your PC.'
+              'See build-info.json for the source revision and build run. Matching PDB symbols are a separate artifact.'
+          ) | Set-Content "$package/BUILD-README.txt" -Encoding utf8
+          $checksums = foreach ($file in Get-ChildItem $package -Recurse -File | Sort-Object FullName) {
+              $relative = $file.FullName.Substring($package.Length + 1).Replace('\', '/')
+              '{0}  {1}' -f (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+          }
+          $checksums | Set-Content "$package/SHA256SUMS.txt" -Encoding ascii
+          Copy-Item "$package/build-info.json", 'build/release/imports.txt',
+              'build/release/config-tests.log', 'build/release/kernel-tests.log' -Destination $symbols
+          $zip = Join-Path $artifacts 'lichii-3c46311-windows-x64-native-zh-CN.zip'
+          Compress-Archive -Path "$package/*" -DestinationPath $zip -CompressionLevel Optimal
+          '{0}  {1}' -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant(),
+              ([IO.Path]::GetFileName($zip)) | Set-Content "$zip.sha256" -Encoding ascii
+          Compress-Archive -Path "$symbols/*" -DestinationPath "$artifacts/lichii-3c46311-windows-x64-native-symbols.zip"
+
+      - name: Upload the complete Windows package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lichii-3c46311-windows-x64-native-zh-CN-${{ github.sha }}
+          path: |
+            artifacts/lichii-3c46311-windows-x64-native-zh-CN.zip
+            artifacts/lichii-3c46311-windows-x64-native-zh-CN.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload matching debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lichii-3c46311-windows-x64-native-symbols-${{ github.sha }}
+          path: artifacts/lichii-3c46311-windows-x64-native-symbols.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Preserve build and test diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: repair-windows-ci-diagnostics-${{ github.sha }}
+          path: |
+            build/release/CMakeCache.txt
+            build/release/CMakeFiles/CMakeConfigureLog.yaml
+            build/release/Testing/Temporary/
+            build/release/config-tests.log
+            build/release/kernel-tests.log
+          if-no-files-found: ignore
+          retention-days: 14
